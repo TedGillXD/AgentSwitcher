@@ -12,6 +12,12 @@ export function availableDeepseekModels(defaultModel: string): string[] {
   return [...new Set([defaultModel, ...BUILT_IN_DEEPSEEK_MODELS])];
 }
 
+export function modelAcceptsImages(profile: Pick<ApiProfileConfig, 'preset' | 'imageInputOverrides'>, model: string): boolean {
+  const overrides = profile.imageInputOverrides;
+  if (overrides && Object.hasOwn(overrides, model)) return overrides[model]!;
+  return profile.preset === 'deepseek' && model === 'deepseek-flash';
+}
+
 export function profileModelReasoning(profile: ApiProfileConfig, model: string): {
   efforts: readonly ReasoningEffort[];
   defaultEffort: ReasoningEffort | null;

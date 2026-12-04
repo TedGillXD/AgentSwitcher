@@ -272,6 +272,22 @@ function apiProfile(id = 'glm'): ApiProfileConfig {
 }
 
 describe('multiple API profile persistence and migration', () => {
+  it('round-trips image input settings for each model including explicit false values', async () => {
+    const codec = aesCodec();
+    const store = new LocalStore(storePath, codec, settings);
+    const profile: ApiProfileConfig = {
+      ...apiProfile(), modelIds: ['glm-fixture', 'constructor'],
+      imageInputOverrides: { 'glm-fixture': false, constructor: true },
+    };
+    await store.update(settings, {}, null, [profile]);
+    const restored = new LocalStore(storePath, codec, settings);
+    await restored.load();
+    expect(restored.profiles).toEqual([profile]);
+    const copy = restored.profiles;
+    copy[0]!.imageInputOverrides!['glm-fixture'] = true;
+    expect(restored.profiles[0]!.imageInputOverrides).toEqual(profile.imageInputOverrides);
+  });
+
   it('round-trips an HTTP API profile with an intranet-style hostname, port, and path', async () => {
     const codec = aesCodec();
     const store = new LocalStore(storePath, codec, settings);
@@ -380,6 +396,18 @@ describe('multiple API profile persistence and migration', () => {
 });
 
 describe('API profile validation', () => {
+  it('removes image overrides for models no longer included and normalizes a reset', () => {
+    expect(validateProfile({ ...apiProfile(), imageInputOverrides: { 'glm-fixture': false, 'removed-model': true } }, 'glm').imageInputOverrides)
+      .toEqual({ 'glm-fixture': false });
+    expect(validateProfile({ ...apiProfile(), imageInputOverrides: {} }, 'glm').imageInputOverrides).toBeUndefined();
+    expect(validateProfile(apiProfile(), 'glm').imageInputOverrides).toBeUndefined();
+  });
+
+  it('bounds the number of image capability overrides before discarding removed models', () => {
+    const imageInputOverrides = Object.fromEntries(Array.from({ length: 1001 }, (_, index) => [`model-${index}`, true]));
+    expect(() => validateProfile({ ...apiProfile(), imageInputOverrides }, 'glm')).toThrow('INVALID_PROFILE');
+  });
+
   it('normalizes profile metadata and never persists credential fields in it', () => {
     const profile = validateProfile({ ...apiProfile(), name: '  GLM work  ', modelIds: ['glm-fixture', 'glm-fixture'], apiKey: 'sk-hidden' }, 'glm');
     expect(profile.name).toBe('GLM work');
@@ -395,6 +423,9 @@ describe('API profile validation', () => {
     ['glm', { defaultModel: 'not-in-list' }], ['glm', { apiKey: 'key\r\nheader' }],
     ['glm', { reasoningEfforts: [] }], ['glm', { reasoningEfforts: { 'glm-fixture': 'high' } }],
     ['glm', { reasoningEfforts: { 'glm-fixture': ['unsupported'] } }],
+    ['glm', { imageInputOverrides: null }], ['glm', { imageInputOverrides: [] }],
+    ['glm', { imageInputOverrides: true }], ['glm', { imageInputOverrides: { 'glm-fixture': 'true' } }],
+    ['glm', { imageInputOverrides: { 'bad model': true } }], ['glm', { imageInputOverrides: { 'glm-fixture': null } }],
   ])('rejects invalid profile id=%s metadata=%j', (id, patch) => {
     expect(() => validateProfile({ ...apiProfile(), ...patch } as SaveProfileInput, id)).toThrow('INVALID_PROFILE');
   });

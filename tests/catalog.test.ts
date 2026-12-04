@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { codexApiProfile, codexModelCatalog, modelCatalog, profileModelCatalog } from '../electron/catalog';
-import { ALL_API_PROFILE_ID } from '../shared/models';
+import { ALL_API_PROFILE_ID, modelAcceptsImages } from '../shared/models';
 
 interface CatalogModel {
   slug: string;
@@ -56,6 +56,36 @@ describe('DeepSeek model catalog', () => {
 });
 
 describe('generic API profile model catalog', () => {
+  it('publishes explicitly configured image input without claiming original-detail or changing context limits', () => {
+    const models = JSON.parse(profileModelCatalog({
+      id: 'custom', name: 'Custom', preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',
+      modelIds: ['vision-model', 'text-model'], defaultModel: 'vision-model',
+      imageInputOverrides: { 'vision-model': true, 'text-model': false },
+    })).models;
+    expect(models).toMatchObject([
+      { slug: 'vision-model', input_modalities: ['text', 'image'], supports_image_detail_original: false, context_window: 131072 },
+      { slug: 'text-model', input_modalities: ['text'], supports_image_detail_original: false, context_window: 131072 },
+    ]);
+  });
+
+  it('can disable built-in image input while retaining its independent context window', () => {
+    const models = JSON.parse(profileModelCatalog({
+      id: 'deepseek', name: 'DeepSeek', preset: 'deepseek', baseUrl: 'https://api.deepseek.com', protocol: 'responses',
+      modelIds: ['deepseek-flash', 'deepseek-v4-pro'], defaultModel: 'deepseek-flash',
+      imageInputOverrides: { 'deepseek-flash': false, 'deepseek-v4-pro': true },
+    })).models;
+    expect(models).toMatchObject([
+      { slug: 'deepseek-flash', input_modalities: ['text'], supports_image_detail_original: false, context_window: 1048576 },
+      { slug: 'deepseek-v4-pro', input_modalities: ['text', 'image'], supports_image_detail_original: false, context_window: 1048576 },
+    ]);
+  });
+
+  it('ignores inherited image overrides and respects an own constructor model setting', () => {
+    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: {} }, 'constructor')).toBe(false);
+    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: { constructor: true } }, 'constructor')).toBe(true);
+    expect(modelAcceptsImages({ preset: 'deepseek', imageInputOverrides: Object.create({ 'deepseek-flash': false }) }, 'deepseek-flash')).toBe(true);
+  });
+
   it('includes only the selected profile models with its default first', () => {
     const models = JSON.parse(profileModelCatalog({
       id: 'kimi', name: 'Kimi', preset: 'kimi', baseUrl: 'https://kimi.example/v1', protocol: 'chat_completions',
@@ -88,5 +118,18 @@ it('distinguishes matching model and configuration names in the combined catalog
   expect(result.models).toMatchObject([
     { slug: 'first/common-model', display_name: 'common-model · Work (1)' },
     { slug: 'second/common-model', display_name: 'common-model · Work (2)' },
+  ]);
+});
+
+it('keeps image support attached to the source profile and upstream ID in a combined catalog', () => {
+  const members = ['first', 'second'].map((id, index) => codexApiProfile({
+    id, name: id, preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',
+    modelIds: ['shared-model'], defaultModel: 'shared-model', imageInputOverrides: { 'shared-model': index === 0 },
+  }));
+  const models = members.flatMap((member) => member.models.map((model) => ({ ...model, slug: `${member.id}/${model.slug}` })));
+  const result = JSON.parse(codexModelCatalog({ id: ALL_API_PROFILE_ID, name: 'All APIs', models }));
+  expect(result.models).toMatchObject([
+    { slug: 'first/shared-model', input_modalities: ['text', 'image'], supports_image_detail_original: false },
+    { slug: 'second/shared-model', input_modalities: ['text'], supports_image_detail_original: false },
   ]);
 });

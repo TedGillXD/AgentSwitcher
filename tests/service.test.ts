@@ -826,6 +826,70 @@ describe('ProfileService connection checks', () => {
 });
 
 describe('ProfileService API profile management', () => {
+  it('persists model image support and publishes it on activation and startup', async () => {
+    const f = await fixture();
+    const profile = await createProfile(f, { imageInputOverrides: { 'example-pro': true, 'example-fast': false } });
+    const reloaded = new LocalStore(f.storePath, codec, f.settings);
+    await reloaded.load();
+    expect(reloaded.profiles.find((item) => item.id === profile.id)?.imageInputOverrides)
+      .toEqual({ 'example-pro': true, 'example-fast': false });
+    const service = new ProfileService({ store: reloaded, processes: f.processes, bridge: f.bridge, version: 'test' });
+    await service.switchProfile(profile.id);
+    const catalogPath = catalogFile(f.settings.codexHome, profile.id);
+    const expected = [
+      { slug: 'example-pro', input_modalities: ['text', 'image'], supports_image_detail_original: false },
+      { slug: 'example-fast', input_modalities: ['text'], supports_image_detail_original: false },
+    ];
+    expect(JSON.parse(await readConfig(catalogPath)).models).toMatchObject(expected);
+    await writeFile(catalogPath, '{"models":[]}');
+    await f.bridge.stop();
+    await service.initialize();
+    expect((await service.getState()).lastError).toBeNull();
+    expect(JSON.parse(await readConfig(catalogPath)).models).toMatchObject(expected);
+  });
+
+  it('retains omitted image overrides, prunes removed models, and honors an explicit reset', async () => {
+    const f = await fixture();
+    const profile = await createProfile(f, { imageInputOverrides: { 'example-pro': true, 'example-fast': false } });
+    const renamed = await f.service.saveProfile({
+      ...profile, name: 'Renamed API', baseUrl: `${profile.baseUrl}/chat/completions/`, imageInputOverrides: undefined,
+    });
+    expect(renamed.profiles.find((item) => item.id === profile.id)?.imageInputOverrides)
+      .toEqual({ 'example-pro': true, 'example-fast': false });
+    const pruned = await f.service.saveProfile({ ...profile, modelIds: ['example-pro'], imageInputOverrides: undefined });
+    expect(pruned.profiles.find((item) => item.id === profile.id)?.imageInputOverrides).toEqual({ 'example-pro': true });
+    const cleared = await f.service.saveProfile({ ...profile, modelIds: ['example-pro'], imageInputOverrides: {} });
+    expect(cleared.profiles.find((item) => item.id === profile.id)?.imageInputOverrides).toBeUndefined();
+    await f.service.switchProfile(profile.id);
+    expect(JSON.parse(await readConfig(catalogFile(f.settings.codexHome, profile.id))).models)
+      .toMatchObject([{ slug: 'example-pro', input_modalities: ['text'] }]);
+  });
+
+  it.each([
+    { baseUrl: 'https://other.example/v1' },
+    { preset: 'kimi' as const },
+  ])('does not inherit omitted image settings when the connection changes: %j', async (change) => {
+    const f = await fixture();
+    const profile = await createProfile(f, { imageInputOverrides: { 'example-pro': true } });
+    const edited = await f.service.saveProfile({ ...profile, ...change, imageInputOverrides: undefined });
+    expect(edited.profiles.find((item) => item.id === profile.id)?.imageInputOverrides).toBeUndefined();
+    const explicit = await f.service.saveProfile({ ...profile, ...change, imageInputOverrides: { 'example-fast': true } });
+    expect(explicit.profiles.find((item) => item.id === profile.id)?.imageInputOverrides).toEqual({ 'example-fast': true });
+  });
+
+  it('resets image settings for an endpoint changed through legacy settings and prunes a removed legacy model', async () => {
+    const f = await fixture();
+    const deepseek = (await f.service.getState()).profiles.find((profile) => profile.id === 'deepseek')!;
+    await f.service.saveProfile({
+      ...deepseek, modelIds: [...deepseek.modelIds, 'old-custom'],
+      imageInputOverrides: { 'deepseek-flash': false, 'old-custom': true },
+    });
+    const changedModel = await f.service.saveSettings({ ...f.settings, deepseekModel: 'deepseek-v4-pro' });
+    expect(changedModel.profiles.find((item) => item.id === 'deepseek')?.imageInputOverrides).toEqual({ 'deepseek-flash': false });
+    const changedEndpoint = await f.service.saveSettings({ ...f.settings, deepseekBaseUrl: 'https://other.example/v1' });
+    expect(changedEndpoint.profiles.find((item) => item.id === 'deepseek')?.imageInputOverrides).toBeUndefined();
+  });
+
   it('creates and edits independent API configurations, retaining a blank key and deleting only the requested key', async () => {
     const f = await fixture();
     const first = await createProfile(f, { name: 'First API', apiKey: 'sk-first-profile' });
@@ -1356,10 +1420,12 @@ describe('ProfileService aggregate API mode', () => {
     const first = await createProfile(f, {
       name: 'First account', baseUrl: 'https://first.example/v1', protocol: 'responses', apiKey: firstKey,
       modelIds: ['shared-model'], defaultModel: 'shared-model', reasoningEfforts: { 'shared-model': ['high'] },
+      imageInputOverrides: { 'shared-model': true },
     });
     const second = await createProfile(f, {
       name: 'Second account', baseUrl: 'https://second.example/v1', protocol: 'chat_completions', apiKey: secondKey,
       modelIds: ['shared-model'], defaultModel: 'shared-model', reasoningEfforts: { 'shared-model': ['medium', 'high'] },
+      imageInputOverrides: { 'shared-model': false },
     });
     const firstModel = `${first.id}/shared-model`;
     const secondModel = `${second.id}/shared-model`;
@@ -1393,10 +1459,12 @@ describe('ProfileService aggregate API mode', () => {
       {
         slug: firstModel, display_name: 'shared-model · First account', default_reasoning_level: 'high',
         supported_reasoning_levels: [{ effort: 'high' }],
+        input_modalities: ['text', 'image'], supports_image_detail_original: false,
       },
       {
         slug: secondModel, display_name: 'shared-model · Second account', default_reasoning_level: 'medium',
         supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }],
+        input_modalities: ['text'], supports_image_detail_original: false,
       },
     ]);
     for (const credential of [firstKey, secondKey, continuationKey!]) {

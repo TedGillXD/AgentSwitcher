@@ -204,11 +204,13 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Windows 和 macOS 安装包 / Windows and macOS installers.
 
-          v0.3.1 新增第三方 API 用量。打开「管理配置 → API 用量」，可以查看按配置和模型累计的输入、输出、总 token 数，以及按服务商返回的数据计算的缓存命中率。单独配置和聚合模式的用量会记到实际使用的配置。
+          v0.3.2 新增按模型设置图片输入。打开「管理配置 → 目标 API 配置 → 高级选项 → 图片输入」，先发现或手动填写模型，再为支持图片的模型单独开启；未单独设置的模型沿用默认能力。
 
-          用量从升级后开始在本机累计。缓存命中率只计算明确报告缓存用量的请求。ChatGPT 订阅用量由 ChatGPT 管理。
+          保存后，切回该配置或「全部第三方 API」，Codex 会按更新后的模型能力识别图片。服务商及目标模型仍需实际支持图片；模型发现只查询模型列表，不验证视觉能力。
 
-          v0.3.1 adds third-party API usage under Manage configurations → API usage. See cumulative input, output and total tokens, plus cache hit rates calculated from provider-reported cache counts. Usage from standalone and combined modes is attributed to the configuration and model that handled the request. Local tracking starts after upgrading. Cache rates use only requests with reported cache counts. ChatGPT manages subscription usage separately.
+          v0.3.2 adds per-model image input settings under Manage configurations → the target API configuration → Advanced options → Image input. Discover models or enter their IDs manually, then enable images for the relevant models. Models without an override keep their default capabilities.
+
+          Save and switch back to that configuration or All third-party APIs so Codex reads the updated capabilities. The provider and selected model must support images. Model discovery only queries the model list and does not test vision capabilities.
 
           - Windows x64: Intel / AMD PC；Windows arm64: ARM PC。
           - macOS x64: Intel Mac；macOS arm64: Apple Silicon (M1 及更新)。

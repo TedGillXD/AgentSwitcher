@@ -5,7 +5,7 @@ import {
   LockKeyhole, Pencil, Plus, Power, RefreshCw, Settings2, ShieldCheck, Sparkles,
   Terminal, Trash2, X, Zap,
 } from 'lucide-react';
-import { ALL_API_PROFILE_ID, REASONING_EFFORTS, type ReasoningEffort } from '../../shared/models';
+import { ALL_API_PROFILE_ID, modelAcceptsImages, REASONING_EFFORTS, type ReasoningEffort } from '../../shared/models';
 import type { ApiProfile, ApiProtocol, ApiUsageStats, ApiUsageTotals, AppState, ConnectionResult, Language, ProviderPreset, SaveProfileInput, Settings, UpdateState } from '../../shared/types';
 import { PROVIDER_PRESETS } from '../../shared/provider-presets';
 import { translator, type Translate } from './i18n';
@@ -324,12 +324,14 @@ function ApiUsage({ controller: c }: { controller: Controller }) {
 interface ProfileDraft {
   name: string; preset: ProviderPreset; baseUrl: string; protocol: ApiProtocol; modelsText: string; defaultModel: string;
   reasoningEfforts: NonNullable<ApiProfile['reasoningEfforts']>;
+  imageInputOverrides: NonNullable<ApiProfile['imageInputOverrides']>;
 }
 function profileDraft(profile?: ApiProfile): ProfileDraft {
   return profile ? {
     name: profile.name, preset: profile.preset, baseUrl: profile.baseUrl, protocol: profile.protocol,
     modelsText: profile.modelIds.join('\n'), defaultModel: profile.defaultModel, reasoningEfforts: profile.reasoningEfforts ?? {},
-  } : { name: '', preset: 'custom', baseUrl: '', protocol: 'auto', modelsText: '', defaultModel: '', reasoningEfforts: {} };
+    imageInputOverrides: profile.imageInputOverrides ?? {},
+  } : { name: '', preset: 'custom', baseUrl: '', protocol: 'auto', modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {} };
 }
 function modelIds(text: string): string[] { return [...new Set(text.split(/[\s,]+/).map((model) => model.trim()).filter(Boolean))]; }
 
@@ -342,6 +344,7 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
   const [clearKey, setClearKey] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [reasoningModelChoice, setReasoningModelChoice] = useState('');
+  const [imageModelChoice, setImageModelChoice] = useState('');
   const [connection, setConnection] = useState<ConnectionResult | null>(null);
   const dirty = JSON.stringify(draft) !== baseline || !!key || clearKey;
   const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
@@ -349,6 +352,7 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
   const active = allApiActive || state.activeProfile === profile?.id;
   const models = modelIds(draft.modelsText);
   const reasoningModel = models.includes(reasoningModelChoice) ? reasoningModelChoice : draft.defaultModel || models[0] || '';
+  const imageModel = models.includes(imageModelChoice) ? imageModelChoice : draft.defaultModel || models[0] || '';
   const selectedEfforts = Object.hasOwn(draft.reasoningEfforts, reasoningModel) ? draft.reasoningEfforts[reasoningModel] ?? [] : [];
   const keyAvailable = Boolean(key.trim() || profile?.hasApiKey && !clearKey);
   const valid = !!draft.baseUrl.trim() && (keyAvailable || !!profile && clearKey) && state.encryptionAvailable;
@@ -358,11 +362,19 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
       const next = profileDraft(profile); setDraft(next); setBaseline(JSON.stringify(next));
     }
   }, [profile]);
-  const setField = <K extends keyof ProfileDraft>(name: K, value: ProfileDraft[K]) => { setDraft((old) => ({ ...old, [name]: value })); if (name === 'baseUrl' || name === 'protocol') setConnection(null); };
+  const setField = <K extends keyof ProfileDraft>(name: K, value: ProfileDraft[K]) => { setDraft((old) => ({ ...old, [name]: value })); if (name === 'protocol') setConnection(null); };
+  const setBaseUrl = (baseUrl: string) => {
+    setDraft((old) => {
+      const sameAddress = old.baseUrl.trim().replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '');
+      return { ...old, baseUrl, imageInputOverrides: sameAddress ? old.imageInputOverrides : {} };
+    });
+    setConnection(null);
+  };
   const chooseTemplate = (preset: ProviderPreset) => {
     const template = PROVIDER_PRESETS.find((entry) => entry.preset === preset)!;
-    setDraft({ name: template.name, preset, baseUrl: template.baseUrl, protocol: template.protocol, modelsText: '', defaultModel: '', reasoningEfforts: {} });
+    setDraft({ name: template.name, preset, baseUrl: template.baseUrl, protocol: template.protocol, modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {} });
     setReasoningModelChoice('');
+    setImageModelChoice('');
     setConnection(null);
   };
   const setReasoningEffort = (effort: ReasoningEffort, enabled: boolean) => {
@@ -371,6 +383,13 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
     if (efforts.length) reasoningEfforts[reasoningModel] = efforts;
     else delete reasoningEfforts[reasoningModel];
     setField('reasoningEfforts', reasoningEfforts);
+  };
+  const setImageInput = (enabled: boolean) => {
+    setDraft((old) => {
+      const imageInputOverrides = { ...old.imageInputOverrides, [imageModel]: enabled };
+      if (enabled === modelAcceptsImages({ preset: old.preset }, imageModel)) delete imageInputOverrides[imageModel];
+      return { ...old, imageInputOverrides };
+    });
   };
   const discovered = async () => c.run('test', async () => {
     const result = await api!.testConnection({ profileId: profile?.id, apiKey: key.trim() || undefined, baseUrl: draft.baseUrl.trim(), protocol: draft.protocol });
@@ -386,6 +405,7 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
     const input: SaveProfileInput = {
       id: profile?.id, name, preset: draft.preset, baseUrl: draft.baseUrl.trim(), protocol: draft.protocol,
       modelIds: models.length ? models : undefined, defaultModel: draft.defaultModel || undefined,
+      imageInputOverrides: Object.fromEntries(Object.entries(draft.imageInputOverrides).filter(([model]) => models.includes(model))),
       apiKey: key.trim() || undefined, clearApiKey: clearKey && !key.trim(),
     };
     if (draft.preset !== 'deepseek') {
@@ -406,7 +426,7 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
       <div className="field preset-field"><label>{t('provider')}</label><div className="provider-templates">{PROVIDER_PRESETS.map((template) => <button key={template.preset} className={draft.preset === template.preset ? 'selected' : ''} disabled={!!c.busy || active} onClick={() => chooseTemplate(template.preset)}><ProviderIcon preset={template.preset} small /><span>{template.name || t('custom')}</span>{draft.preset === template.preset && <Check size={12} />}</button>)}</div><p className="field-hint">{t('templateHint')}</p></div>
       <section className="settings-section connection-section">
         <div className="field"><label htmlFor="profile-name">{t('name')}<span className="optional-label">{t('optional')}</span></label><input id="profile-name" value={draft.name} maxLength={80} placeholder={t('namePlaceholder')} onChange={(event) => setField('name', event.target.value)} disabled={!!c.busy || active} /></div>
-        <div className="field"><label htmlFor="base-url">{t('baseUrl')}</label><input id="base-url" type="url" spellCheck={false} value={draft.baseUrl} placeholder={t('baseUrlPlaceholder')} onChange={(event) => setField('baseUrl', event.target.value)} disabled={!!c.busy || active} /></div>
+        <div className="field"><label htmlFor="base-url">{t('baseUrl')}</label><input id="base-url" type="url" spellCheck={false} value={draft.baseUrl} placeholder={t('baseUrlPlaceholder')} onChange={(event) => setBaseUrl(event.target.value)} disabled={!!c.busy || active} /></div>
         <div className="field"><div className="field-label"><label htmlFor="api-key">{t('apiKey')}</label>{profile?.hasApiKey && !clearKey && <span className="saved-key-label"><Check size={11} />{t('keySaved')}</span>}</div><div className="input-wrap"><input id="api-key" type={showKey ? 'text' : 'password'} value={key} autoComplete="off" spellCheck={false} placeholder={profile?.hasApiKey && !clearKey ? t('keyStoredPlaceholder') : t('apiKeyPlaceholder')} onChange={(event) => { setKey(event.target.value); setConnection(null); if (event.target.value) setClearKey(false); }} disabled={!!c.busy || active} /><button type="button" className="input-action" aria-label={t(showKey ? 'hideKey' : 'showKey')} title={t(showKey ? 'hideKey' : 'showKey')} onClick={() => setShowKey(!showKey)} disabled={active}>{showKey ? <EyeOff size={15} /> : <Eye size={15} />}</button></div>{clearKey ? <p className="field-hint key-removal">{t('removePending')}<button onClick={() => setClearKey(false)}>{t('undo')}</button></p> : profile?.hasApiKey && <div className="key-hint-row"><span className="field-hint">{t('savedKeyHint')}</span><button className="text-button danger-text" disabled={!!c.busy || active} onClick={() => { setClearKey(true); setKey(''); setConnection(null); }}><Trash2 size={11} />{t('removeKey')}</button></div>}</div>
         {!state.encryptionAvailable && <p className="field-warning"><CircleAlert size={13} />{t('noEncryption')}</p>}
         <div className="discovery-row"><button className="button secondary test-button" disabled={c.disabled || allApiActive || !draft.baseUrl.trim() || !keyAvailable} onClick={() => void discovered()}>{c.busy === 'test' ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{c.busy === 'test' ? t('testing') : t('test')}</button><span>{models.length ? t('modelsCount', { count: models.length }) : t('discoveryHint')}</span></div>
@@ -417,11 +437,27 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
         <div className="field"><label htmlFor="protocol">{t('protocol')}</label><select id="protocol" value={draft.protocol} onChange={(event) => setField('protocol', event.target.value as ApiProtocol)} disabled={!!c.busy || active}><option value="auto">{t('protocolAuto')}</option><option value="responses">{t('protocolResponses')}</option><option value="chat_completions">{t('protocolChat')}</option></select><p className="field-hint">{t('protocolHint')}</p></div>
         <div className="field"><label htmlFor="model-ids">{t('models')}</label><textarea id="model-ids" value={draft.modelsText} spellCheck={false} placeholder={t('modelsPlaceholder')} onChange={(event) => { const ids = modelIds(event.target.value); setDraft((old) => ({ ...old, modelsText: event.target.value, defaultModel: ids.includes(old.defaultModel) ? old.defaultModel : '' })); }} disabled={!!c.busy || active} rows={4} /><p className="field-hint">{t('modelsHint')}</p></div>
         <div className="field"><label htmlFor="default-model">{t('defaultModel')}</label><select id="default-model" value={draft.defaultModel} disabled={!!c.busy || active || !models.length} onChange={(event) => setField('defaultModel', event.target.value)}><option value="">{t('automaticDefault')}</option>{models.map((model) => <option key={model} value={model}>{model}</option>)}</select><p className="field-hint">{t('defaultHint')}</p></div>
-        {draft.preset !== 'deepseek' && <fieldset className="reasoning-settings" disabled={!!c.busy || active}>
+        <fieldset className="model-settings" disabled={!!c.busy || active}>
+          <legend>{t('imageInput')}</legend>
+          {imageModel ? <>
+            <div className="field">
+              <label htmlFor="image-model">{t('model')}</label>
+              <select id="image-model" value={imageModel} onChange={(event) => setImageModelChoice(event.target.value)}>
+                {models.map((model) => <option key={model} value={model}>{model}</option>)}
+              </select>
+            </div>
+            <div className="model-image-toggle">
+              <span aria-hidden="true">{t('allowImageInput')}</span>
+              <Toggle label={t('allowImageInput')} checked={modelAcceptsImages(draft, imageModel)} onChange={setImageInput} />
+            </div>
+            <p className="field-hint">{t('imageInputHint')}</p>
+          </> : <p className="field-hint">{t('imageInputModelsHint')}</p>}
+        </fieldset>
+        {draft.preset !== 'deepseek' && <fieldset className="model-settings" disabled={!!c.busy || active}>
           <legend>{t('reasoningEfforts')}</legend>
           {reasoningModel ? <>
             <div className="field">
-              <label htmlFor="reasoning-model">{t('reasoningModel')}</label>
+              <label htmlFor="reasoning-model">{t('model')}</label>
               <select id="reasoning-model" value={reasoningModel} onChange={(event) => setReasoningModelChoice(event.target.value)}>
                 {models.map((model) => <option key={model} value={model}>{model}</option>)}
               </select>

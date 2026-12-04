@@ -19,7 +19,7 @@ macOS 安装包要求 macOS 13 或更新版本，同时提供 ZIP 包。安装�
 
 - 主面板和托盘可切换 ChatGPT 个人订阅、全部第三方 API 或任一单独配置。进入聚合模式后，可以直接在 Codex 的模型菜单中切换各套 API 的模型。
 - 独立的配置管理窗口，支持新增、编辑、删除配置。内置 DeepSeek、GLM、Kimi 模板，也支持自定义名称、API 地址和 API Key。
-- 自动读取服务商模型列表，每套配置可选择多个模型和默认模型；高级选项可以手动填写模型及接口协议。
+- 自动读取服务商模型列表，每套配置可选择多个模型和默认模型；高级选项可以手动填写模型、接口协议，并按模型设置图片输入。
 - 在「管理配置 → API 用量」查看第三方配置及模型的累计 token 数和缓存命中率。单独配置和聚合模式共用统计。
 - 密钥由 Windows DPAPI / macOS Keychain 提供的 Electron `safeStorage` 加密，仅存本机；不会返回给界面，不写入 `localStorage` 或 Codex 配置。
 - 简体中文 / English，语言持久化；支持开机启动和托盘菜单切换。Windows 面板靠近托盘、macOS 面板位于菜单栏图标下方，支持多屏及不同缩放比例。
@@ -71,6 +71,8 @@ pnpm dist:mac             # macOS Intel + Apple Silicon DMG / ZIP
 
 自定义 API、GLM 和 Kimi 可在“高级选项”的“支持的思考强度”中按模型勾选服务商支持的档位。保存并切换到该配置后，可在 Codex 的模型菜单中选择档位。
 
+v0.3.2 起，可在「管理配置 → 目标 API 配置 → 高级选项 → 图片输入」为每个模型单独开启图片输入。先点击“测试并发现模型”或手动填写模型 ID，再设置对应模型；未单独设置的模型沿用默认能力。保存后，切回该配置或「全部第三方 API」，Codex 会按新的模型能力识别图片。此设置需要服务商及目标模型实际支持图片输入；“测试并发现模型”只查询模型列表，不验证视觉能力。
+
 API 用量从 v0.3.1 开始按服务商返回的数据累计，仅在本地保存模型、配置标识和用量计数。缓存命中率等于命中的输入 token 数除以明确报告缓存用量的输入 token 数。缺少缓存数据的请求仍计入总 token 用量。ChatGPT 订阅用量由 ChatGPT 管理。
 
 默认使用 `$CODEX_HOME`，否则使用 `~/.codex`。全局配置也会影响共用此目录的 CLI / IDE。程序不会修改 `auth.json`，也不会读取或重写操作系统中的 Codex 登录凭证。切换到 ChatGPT 会设置 `forced_login_method = "chatgpt"`，避免静默使用 OpenAI API 计费。
@@ -97,7 +99,7 @@ API 模式下需要保持 AgentSwitcher 驻留。主动退出会提示连接中�
 - 启动时自动恢复未完成事务只尝试正常退出，不会在后台强制终止桌面应用。
 - 如启动时自动恢复因桌面程序拒绝正常退出而失败，请先手动退出桌面程序，再重新打开 AgentSwitcher；未完成的恢复日志会保留。
 - Microsoft Store 激活无法可靠传递自定义 `CODEX_HOME`，初版因此只支持该安装方式的默认 `~/.codex`。需要自定义目录时使用常规桌面安装。
-- 模型目录要求 Codex 0.144.0 或更新版本；模型能力和支持范围以服务商及客户端版本为准。DeepSeek 使用对应模型元数据；其他配置采用保守的文本能力描述。代理仅允许当前配置启用的模型，不会静默替换模型。
+- 模型目录要求 Codex 0.144.0 或更新版本；模型能力和支持范围以服务商及客户端版本为准。DeepSeek 使用对应模型元数据；其他配置默认采用保守的文本能力描述，可在高级选项按模型开启图片输入。代理仅允许当前配置启用的模型，不会静默替换模型。
 - Chat Completions 适配支持文本、图片、函数工具、自定义工具和流式事件。服务商原生托管工具、加密历史、`previous_response_id` 和部分文件/音频输入无法通过通用适配表达时会明确报错。初版关闭内置网页搜索；不能保证所有仅提供地址和密钥的服务都实现 Codex 需要的完整工具能力。
 - 内联 TOML 表中不能安全增删的目标字段会返回格式错误，不覆盖原配置。首次切换前可打开配置目录，手动将这些目标字段改为常规表。
 - 自动恢复只会在当前文件与事务写入版本一致时执行；外部编辑产生冲突时保留文件并报错。完整恢复日志在应用数据目录的加密 `settings.json` 内。
@@ -129,5 +131,7 @@ Use a new chat after switching providers. On macOS, changing configurations auto
 The loopback proxy forwards native Responses API requests or adapts them to OpenAI-compatible Chat Completions. Automatic model discovery uses `/models`; custom services without discovery require manual model IDs. Your actual key is never written to Codex configuration or renderer storage. There is no AgentSwitcher cloud service. Platform login, real provider inference and signed distribution require acceptance testing on each target OS.
 
 Open Manage configurations → API usage to see cumulative third-party tokens by configuration and model. Local tracking starts with v0.3.1. The cache hit rate divides cached input tokens by input tokens from requests that reported a cache count. ChatGPT manages subscription usage separately.
+
+Starting with v0.3.2, open Manage configurations → the target API configuration → Advanced options → Image input to enable images separately for each model. Discover models first or enter their IDs manually, then set the relevant models; models without an override keep their default capabilities. Save and switch back to that configuration or All third-party APIs so Codex reads the updated capabilities. The provider and selected model must support image input. Model discovery only queries the model list and does not test vision capabilities.
 
 Version 0.2.8 fixes local validation rejecting explicitly entered `http://` intranet API URLs before a request was sent. HTTP and HTTPS now work consistently for validation, model discovery, saving and reloading profiles, and proxy forwarding. URLs with embedded credentials, query parameters or fragments remain rejected, and requests do not follow redirects. Prefer HTTPS; HTTP sends API keys and request content in plaintext and should only be used on trusted networks.

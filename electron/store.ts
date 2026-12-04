@@ -72,6 +72,16 @@ function validateReasoningEfforts(input: unknown, modelIds: string[]): ApiProfil
   return supported.length ? Object.fromEntries(supported) : undefined;
 }
 
+function validateImageInputOverrides(input: unknown, modelIds: string[]): ApiProfileConfig['imageInputOverrides'] {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AppError('INVALID_PROFILE');
+  const entries = Object.entries(input);
+  if (entries.length > 1000 || entries.some(([model, enabled]) =>
+    !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model) || typeof enabled !== 'boolean')) throw new AppError('INVALID_PROFILE');
+  const supported = entries.filter(([model]) => modelIds.includes(model));
+  return supported.length ? Object.fromEntries(supported) : undefined;
+}
+
 export function validateProfile(input: SaveProfileInput, id: string): ApiProfileConfig {
   const validId = /^[a-z][a-z0-9_-]{0,63}$/;
   const modelId = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -88,9 +98,11 @@ export function validateProfile(input: SaveProfileInput, id: string): ApiProfile
   const defaultModel = input.defaultModel ?? modelIds[0]!;
   if (typeof defaultModel !== 'string' || !modelId.test(defaultModel) || !modelIds.includes(defaultModel)) throw new AppError('INVALID_PROFILE');
   const reasoningEfforts = validateReasoningEfforts(input.reasoningEfforts, modelIds);
+  const imageInputOverrides = validateImageInputOverrides(input.imageInputOverrides, modelIds);
   return {
     id, name: input.name.trim(), preset: input.preset, baseUrl: validateBaseUrl(input.baseUrl), protocol: input.protocol,
     modelIds, defaultModel, ...(reasoningEfforts && input.preset !== 'deepseek' ? { reasoningEfforts } : {}),
+    ...(imageInputOverrides ? { imageInputOverrides } : {}),
   };
 }
 

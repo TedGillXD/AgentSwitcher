@@ -174,6 +174,21 @@ try {
   await page.evaluate(id => window.agentSwitcher.openSettings(id), added.id);
   await expect(manager.locator('#base-url')).toHaveValue('https://provider.example/v1');
   expect(await manager.locator('#api-key').inputValue()).toBe('');
+  await manager.getByRole('button', { name: 'Advanced options', exact: true }).click();
+  const imageSettings = manager.getByRole('group', { name: 'Image input', exact: true });
+  const imageModel = imageSettings.getByLabel('Model', { exact: true });
+  const allowImages = imageSettings.getByRole('switch', { name: 'Allow image attachments' });
+  await expect(imageModel).toHaveValue('glm-smoke-pro');
+  await expect(allowImages).toHaveAttribute('aria-checked', 'false');
+  await imageModel.selectOption('glm-smoke-flash');
+  await allowImages.click();
+  await expect(allowImages).toHaveAttribute('aria-checked', 'true');
+  await imageModel.selectOption('glm-smoke-pro');
+  await expect(allowImages).toHaveAttribute('aria-checked', 'false');
+  await manager.getByRole('button', { name: 'Save configuration', exact: true }).click();
+  await expect(manager.getByRole('button', { name: 'Save configuration', exact: true })).toBeDisabled();
+  expect((await manager.evaluate(() => window.agentSwitcher.getState())).profiles.find(profile => profile.id === added.id).imageInputOverrides)
+    .toEqual({ 'glm-smoke-flash': true });
   await manager.locator('#profile-name').fill('Unsaved native window draft');
   await clickToHide(manager, manager.getByRole('button', { name: 'Close settings', exact: true }));
   expect(await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(target => target.webContents.getURL().includes('window=settings')).isVisible())).toBe(false);
@@ -222,6 +237,7 @@ try {
   const reloadedProfile = loaded.profiles.find(profile => profile.name === 'GLM smoke');
   expect(reloadedProfile.hasApiKey).toBe(true);
   expect(reloadedProfile.modelIds).toEqual(['glm-smoke-pro', 'glm-smoke-flash']);
+  expect(reloadedProfile.imageInputOverrides).toEqual({ 'glm-smoke-flash': true });
   const renamed = await reopened.evaluate(id => window.agentSwitcher.saveProfile({
     id, name: 'GLM renamed', preset: 'glm', baseUrl: 'https://provider.example/v1',
     protocol: 'chat_completions', modelIds: ['glm-smoke-pro', 'glm-smoke-flash'], defaultModel: 'glm-smoke-pro',

@@ -189,6 +189,7 @@ export class ProfileService {
         profiles = profiles.map((profile) => profile.id === 'deepseek' ? {
           ...profile, baseUrl: settings.deepseekBaseUrl, defaultModel: settings.deepseekModel,
           modelIds, reasoningEfforts: retainReasoningEfforts(profile.reasoningEfforts, modelIds),
+          imageInputOverrides: settings.deepseekBaseUrl === profile.baseUrl ? profile.imageInputOverrides : undefined,
         } : profile);
       }
       if (settings.launchAtLogin !== previous.launchAtLogin) this.options.onLoginPreference?.(settings.launchAtLogin);
@@ -229,7 +230,9 @@ export class ProfileService {
       const name = input.name?.trim() || PROVIDER_PRESETS.find((p) => p.preset === input.preset)?.name || new URL(baseUrl).hostname;
       const reasoningEfforts = input.reasoningEfforts === undefined && existing && existing.preset === input.preset ?
         retainReasoningEfforts(existing.reasoningEfforts, modelIds ?? []) : input.reasoningEfforts;
-      const profile = validateProfile({ ...input, name, baseUrl, modelIds, defaultModel, reasoningEfforts }, id);
+      const imageInputOverrides = input.imageInputOverrides === undefined && existing &&
+        existing.preset === input.preset && existing.baseUrl === baseUrl ? existing.imageInputOverrides : input.imageInputOverrides;
+      const profile = validateProfile({ ...input, name, baseUrl, modelIds, defaultModel, reasoningEfforts, imageInputOverrides }, id);
       const selection = secrets.profileSelections?.[id];
       if (existing && secrets.profileSelections && profile.defaultModel !== existing.defaultModel) {
         delete secrets.profileSelections[id];

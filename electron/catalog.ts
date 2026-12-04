@@ -1,4 +1,4 @@
-import { availableDeepseekModels, profileModelReasoning, type ReasoningEffort } from '../shared/models';
+import { availableDeepseekModels, modelAcceptsImages, profileModelReasoning, type ReasoningEffort } from '../shared/models';
 import type { ApiProfileConfig } from '../shared/types';
 
 const REASONING_DESCRIPTIONS: Record<ReasoningEffort, string> = {
@@ -53,8 +53,8 @@ export function codexModelCatalog(config: CodexApiProfile): string {
     const { efforts, defaultEffort } = profileModelReasoning(profile, upstreamId);
     const modelName = upstreamId === 'deepseek-flash' ? 'DeepSeek-Flash' : upstreamId === 'deepseek-v4-pro' ? 'DeepSeek-V4-Pro' : upstreamId;
     const deepseek = profile.preset === 'deepseek';
-    const image = deepseek && upstreamId === 'deepseek-flash';
-    const contextWindow = deepseek && (image || upstreamId === 'deepseek-v4-pro') ? 1048576 : 131072;
+    const image = modelAcceptsImages(profile, upstreamId);
+    const contextWindow = deepseek && (upstreamId === 'deepseek-flash' || upstreamId === 'deepseek-v4-pro') ? 1048576 : 131072;
     const sameNameIds = idsByName.get(profile.name)!;
     const configurationName = sameNameIds.length > 1 ? `${profile.name} (${sameNameIds.indexOf(profile.id) + 1})` : profile.name;
     return {
@@ -64,7 +64,7 @@ export function codexModelCatalog(config: CodexApiProfile): string {
       prefer_websockets: false, support_verbosity: true, default_verbosity: 'low',
       apply_patch_tool_type: 'freeform', web_search_tool_type: 'text',
       input_modalities: image ? ['text', 'image'] : ['text'],
-      supports_image_detail_original: image,
+      supports_image_detail_original: image && deepseek && upstreamId === 'deepseek-flash',
       truncation_policy: { mode: 'tokens', limit: 10000 },
       supports_parallel_tool_calls: true, tool_mode: null, multi_agent_version: 'v2',
       use_responses_lite: false, include_skills_usage_instructions: false,

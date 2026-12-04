@@ -16,6 +16,8 @@ export interface ApiProfileConfig {
   defaultModel: string;
   /** Supported Codex reasoning levels keyed by model ID. */
   reasoningEfforts?: Partial<Record<string, ReasoningEffort[]>>;
+  /** Explicit image input support keyed by the upstream model ID. */
+  imageInputOverrides?: Record<string, boolean>;
 }
 
 export interface ApiProfile extends ApiProfileConfig { hasApiKey: boolean }
@@ -31,6 +33,8 @@ export interface SaveProfileInput {
   defaultModel?: string;
   /** Omit to keep existing levels, or pass an empty object to clear them. */
   reasoningEfforts?: ApiProfileConfig['reasoningEfforts'];
+  /** Omit to keep existing support on the same endpoint, or pass {} to reset it. */
+  imageInputOverrides?: ApiProfileConfig['imageInputOverrides'];
   apiKey?: string;
   clearApiKey?: boolean;
 }
