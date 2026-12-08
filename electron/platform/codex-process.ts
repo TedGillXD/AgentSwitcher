@@ -12,6 +12,8 @@ export interface CodexInstallation {
   aumid?: string
   /** Exact main executable inside a macOS bundle. */
   executablePath?: string
+  /** Independent desktop instance, identified by its Electron user-data directory. */
+  userDataPath?: string
 }
 
 export interface CommandOptions {
@@ -70,7 +72,7 @@ const runCommand: CommandRunner = (file, args, options = {}) =>
         env: options.env,
       },
       (error, stdout, stderr) => {
-        if (error) reject(error)
+        if (error) reject(Object.assign(error, { stdout, stderr }))
         else resolve({ stdout, stderr })
       },
     )
@@ -179,6 +181,51 @@ function safePath(value: string): boolean {
 
 function isBundledCliPath(value: string): boolean {
   return /[\\/](?:resources|node_modules|vendor|bin)[\\/]/i.test(value)
+}
+
+/** Decode Windows argv quoting without running a shell or inspecting process env. */
+function windowsArguments(commandLine: string): string[] | null {
+  const args: string[] = []
+  let index = 0
+  while (index < commandLine.length) {
+    while (/\s/.test(commandLine[index] ?? '') && index < commandLine.length) index++
+    if (index === commandLine.length) break
+    let value = ''
+    let quoted = false
+    while (index < commandLine.length) {
+      const char = commandLine[index]!
+      if (/\s/.test(char) && !quoted) break
+      if (char === '\\') {
+        const start = index
+        while (commandLine[index] === '\\') index++
+        const count = index - start
+        if (commandLine[index] !== '"') {
+          value += '\\'.repeat(count)
+          continue
+        }
+        value += '\\'.repeat(Math.floor(count / 2))
+        if (count % 2 !== 0) {
+          value += '"'
+          index++
+          continue
+        }
+      }
+      if (commandLine[index] === '"') {
+        if (quoted && commandLine[index + 1] === '"') {
+          value += '"'
+          index += 2
+        } else {
+          quoted = !quoted
+          index++
+        }
+      } else {
+        value += commandLine[index++]!
+      }
+    }
+    if (quoted) return null
+    args.push(value)
+  }
+  return args
 }
 
 export class CodexProcess {
@@ -298,20 +345,37 @@ export class CodexProcess {
 
   async launch(installation: CodexInstallation, env?: NodeJS.ProcessEnv, options: LaunchOptions = {}): Promise<void> {
     this.assertSupported(installation)
+    if (installation.kind === 'store' && installation.userDataPath) {
+      throw new Error('Microsoft Store installations do not support independent Codex instances. Select a regular desktop installation.')
+    }
     const launchEnv = env ? { ...env } : { ...this.env }
     // AgentSwitcher can itself have been started by a Node tooling host. Passing
     // this Electron-specific flag would launch Codex as Node instead of a GUI.
     delete launchEnv.ELECTRON_RUN_AS_NODE
+    // A switcher started inside an isolated Codex must not accidentally reopen
+    // that instance when the user asks for the default desktop.
+    delete launchEnv.CODEX_ELECTRON_USER_DATA_PATH
+    const userDataPath = installation.userDataPath
+    if (userDataPath) {
+      if (!launchEnv.CODEX_HOME || !this.absolutePath(launchEnv.CODEX_HOME) || !safePath(launchEnv.CODEX_HOME)) {
+        throw new Error('An independent Codex instance requires an absolute CODEX_HOME path.')
+      }
+      launchEnv.CODEX_ELECTRON_USER_DATA_PATH = userDataPath
+    }
     try {
       if (installation.kind === 'app') {
-        const args = ['-a', installation.path]
+        // LaunchServices can otherwise reuse a different isolated instance of
+        // the same bundle after the requested instance has been stopped.
+        const args = ['-n', '-a', installation.path]
         // LaunchServices does not reliably inherit a shell environment. This
         // non-secret path is explicitly supplied to the new app instance.
         if (launchEnv.CODEX_HOME) args.push('--env', `CODEX_HOME=${launchEnv.CODEX_HOME}`)
+        if (userDataPath) args.push('--env', `CODEX_ELECTRON_USER_DATA_PATH=${userDataPath}`)
         // Existing desktop chats resume with their saved modelProvider. Changing
         // config.toml alone can pair a new API model with the old ChatGPT provider.
         // Unified ChatGPT.app also has Chat/Work modes; explicitly select Codex.
         if (options.newThread) args.push('codex://threads/new?mode=codex')
+        if (userDataPath) args.push('--args', `--user-data-dir=${userDataPath}`)
         await this.run('/usr/bin/open', args, { env: launchEnv })
       } else if (installation.kind === 'store') {
         if (!installation.aumid || !/^[\w.-]+![\w.-]+$/.test(installation.aumid)) {
@@ -319,7 +383,7 @@ export class CodexProcess {
         }
         await this.spawn('explorer.exe', [`shell:AppsFolder\\${installation.aumid}`], launchEnv)
       } else {
-        await this.spawn(installation.path, [], launchEnv)
+        await this.spawn(installation.path, userDataPath ? [`--user-data-dir=${userDataPath}`] : [], launchEnv)
       }
     } catch {
       throw new Error('Could not launch Codex. Check its application path in Settings.')
@@ -410,21 +474,48 @@ export class CodexProcess {
       const { stdout } = await this.powershell(WINDOWS_PROCESS_SCRIPT, {
         AGENT_SWITCHER_DESKTOP_PATH: installation.path,
       })
-      return jsonArray<WindowsProcessRecord>(stdout)
+      const candidates = jsonArray<WindowsProcessRecord>(stdout)
         .filter((record) => validPid(record.pid) && record.pid !== process.pid &&
           typeof record.path === 'string' && this.samePath(record.path, installation.path) &&
           !/(?:^|[\s"])--type(?:=|[\s"])/.test(record.commandLine ?? ''))
+      if (candidates.some((record) => !record.commandLine?.trim())) {
+        throw new Error('Could not identify the Codex desktop instance. Check application permissions and try again.')
+      }
+      return candidates.filter((record) => this.matchesInstance(record.commandLine, installation.userDataPath))
         .map((record) => record.pid)
     }
     const executable = installation.executablePath ?? path.posix.join(
       installation.path, 'Contents', 'MacOS', path.posix.basename(installation.path, '.app'),
     )
     const { stdout } = await this.run('/bin/ps', ['-ww', '-axo', 'pid=,comm='], { env: this.env })
-    return stdout.split('\n').flatMap((line) => {
+    const candidates = stdout.split('\n').flatMap((line) => {
       const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
       if (!match) return []
       const pid = Number(match[1])
       return validPid(pid) && pid !== process.pid && match[2] === executable ? [pid] : []
+    })
+    if (candidates.length === 0) return []
+    // Keep executable matching separate: ps columns are ambiguous when an app
+    // bundle path contains spaces. Never query the process environment.
+    let argumentsOutput: string
+    try {
+      const output = await this.run('/bin/ps', [
+        '-ww', '-p', candidates.join(','), '-o', 'pid=,args=',
+      ], { env: this.env })
+      argumentsOutput = output.stdout
+    } catch (error) {
+      // ps exits 1 with no output when all selected processes exited between
+      // the executable and argument snapshots. Other failures remain visible.
+      if (error !== null && typeof error === 'object' && 'code' in error && error.code === 1 &&
+        'stdout' in error && error.stdout === '') return []
+      throw error
+    }
+    return argumentsOutput.split('\n').flatMap((line) => {
+      const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
+      if (!match) return []
+      const pid = Number(match[1])
+      return candidates.includes(pid) &&
+        this.matchesInstance(match[2], installation.userDataPath) ? [pid] : []
     })
   }
 
@@ -441,13 +532,48 @@ export class CodexProcess {
       : path.posix.normalize(a) === path.posix.normalize(b)
   }
 
+  private absolutePath(value: string): boolean {
+    return this.platform === 'win32' ? path.win32.isAbsolute(value) : path.posix.isAbsolute(value)
+  }
+
+  private matchesInstance(commandLine: string | undefined, userDataPath?: string): boolean {
+    // An inaccessible command line cannot prove which desktop owns a PID.
+    if (!commandLine) return false
+    if (this.platform === 'win32') {
+      const args = windowsArguments(commandLine)
+      if (!args) return false
+      const values: Array<string | undefined> = []
+      for (let index = 0; index < args.length; index++) {
+        const argument = args[index]!
+        if (argument.toLowerCase() === '--user-data-dir') values.push(args[++index])
+        else if (argument.toLowerCase().startsWith('--user-data-dir=')) values.push(argument.slice(16))
+      }
+      if (!userDataPath) return values.length === 0
+      return values.length === 1 && !!values[0] && this.samePath(values[0], userDataPath)
+    }
+    const markers = [...commandLine.matchAll(/(?:^|\s)["']?--user-data-dir(?==|\s|["'](?:\s|$)|$)/g)]
+    if (!userDataPath) return markers.length === 0
+    if (markers.length !== 1) return false
+    const escaped = userDataPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // macOS ps joins argv without preserving shell quoting. Match the complete
+    // known directory (including any literal spaces or quotes), never a prefix.
+    // Our launcher always places this marker last, so a path ending in what
+    // looks like another option cannot be confused with a different instance.
+    const value = `(?:${escaped}|"${escaped}"|'${escaped}')`
+    const flag = `(?:--user-data-dir(?:=|\\s+)${value}|"--user-data-dir=${escaped}"|'--user-data-dir=${escaped}')`
+    return new RegExp(`(?:^|\\s)${flag}$`).test(commandLine)
+  }
+
   private assertSupported(installation: CodexInstallation): void {
     const compatible = this.platform === 'darwin' ? installation.kind === 'app' :
       this.platform === 'win32' && (installation.kind === 'executable' || installation.kind === 'store')
-    const absolute = this.platform === 'win32' ? path.win32.isAbsolute(installation.path) :
-      path.posix.isAbsolute(installation.path)
+    const absolute = this.absolutePath(installation.path)
     if (!compatible || !absolute || !safePath(installation.path)) {
       throw new Error('Unsupported Codex desktop application path')
+    }
+    if (installation.userDataPath !== undefined &&
+      (!this.absolutePath(installation.userDataPath) || !safePath(installation.userDataPath))) {
+      throw new Error('Unsupported Codex instance user-data path')
     }
   }
 

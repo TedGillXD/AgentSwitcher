@@ -204,6 +204,18 @@ describe('generic API profile configuration', () => {
     expect(restored.model_catalog_json).toBeUndefined();
   });
 
+  it('uses model catalog limits without a global override and restores original ChatGPT limits', () => {
+    const original = 'model = "saved-chatgpt"\nmodel_provider = "openai"\nmodel_context_window = 400000\nmodel_auto_compact_token_limit = 300000\n';
+    const profile = { ...glm, modelContextSettings: { 'glm-fixture': { contextWindow: 262144, autoCompactTokenLimit: 220000 } } };
+    const snapshot = snapshotConfig(original, home);
+    const written = apiConfig(original, home, 23456, token, profile);
+    expect(parse(written).model_context_window).toBeUndefined();
+    expect(parse(written).model_auto_compact_token_limit).toBeUndefined();
+    const restored = parse(chatgptConfig(written, snapshot));
+    expect(restored.model_context_window).toBe(400000);
+    expect(restored.model_auto_compact_token_limit).toBe(300000);
+  });
+
   it('preserves explicitly selected external catalogs and rejects unsafe provider identifiers', () => {
     const written = apiConfig('', home, 23456, token, glm);
     expect(usesManagedCatalog(written.replace(JSON.stringify(catalogFile(home, glm.id)), JSON.stringify(resolve(home, 'custom.json'))), home)).toBe(false);

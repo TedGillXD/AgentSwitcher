@@ -272,6 +272,29 @@ function apiProfile(id = 'glm'): ApiProfileConfig {
 }
 
 describe('multiple API profile persistence and migration', () => {
+  it('round-trips model context settings and exposes detached copies', async () => {
+    const codec = aesCodec();
+    const store = new LocalStore(storePath, codec, settings);
+    const profile: ApiProfileConfig = {
+      ...apiProfile(), modelContextSettings: { 'glm-fixture': { contextWindow: 262144, autoCompactTokenLimit: 220000 } },
+      reasoningEfforts: { 'glm-fixture': ['high'] }, imageInputOverrides: { 'glm-fixture': false },
+    };
+    const secrets: SecretData = {
+      apiKeys: { glm: 'sk-preserved' }, aggregateContinuationKey: 'primary-continuation-key',
+      secondaryAggregateContinuationKey: 'secondary-continuation-key',
+      secondaryInstance: { profileId: 'all-api', bridgePort: 12345, bridgeToken: 'secondary-token' },
+    };
+    await store.update(settings, secrets, null, [profile]);
+    const restored = new LocalStore(storePath, codec, settings);
+    await restored.load();
+    expect(restored.profiles).toEqual([profile]);
+    const copy = restored.profiles;
+    copy[0]!.modelContextSettings!['glm-fixture']!.contextWindow = 100000;
+    expect(restored.profiles).toEqual([profile]);
+    expect(profileApiKey(restored.getSecrets(), 'glm')).toBe('sk-preserved');
+    expect(restored.getSecrets()).toEqual(secrets);
+  });
+
   it('round-trips image input settings for each model including explicit false values', async () => {
     const codec = aesCodec();
     const store = new LocalStore(storePath, codec, settings);
@@ -396,6 +419,28 @@ describe('multiple API profile persistence and migration', () => {
 });
 
 describe('API profile validation', () => {
+  it('normalizes empty context settings and accepts only integer limits within the usable window', () => {
+    expect(validateProfile({ ...apiProfile(), modelContextSettings: {} }, 'glm')).not.toHaveProperty('modelContextSettings');
+    expect(validateProfile({ ...apiProfile(), modelContextSettings: { 'glm-fixture': {} } }, 'glm')).not.toHaveProperty('modelContextSettings');
+    expect(validateProfile({ ...apiProfile(), modelContextSettings: { 'glm-fixture': { contextWindow: 4096, autoCompactTokenLimit: 3891 } } }, 'glm').modelContextSettings)
+      .toEqual({ 'glm-fixture': { contextWindow: 4096, autoCompactTokenLimit: 3891 } });
+    expect(validateProfile({ ...apiProfile(), modelContextSettings: { 'glm-fixture': { autoCompactTokenLimit: 124518 } } }, 'glm').modelContextSettings)
+      .toEqual({ 'glm-fixture': { autoCompactTokenLimit: 124518 } });
+  });
+
+  it.each([
+    null, [], 'invalid', { 'not-enabled': { contextWindow: 262144 } },
+    { 'glm-fixture': null }, { 'glm-fixture': [] }, { 'glm-fixture': { unknown: 1 } },
+    { 'glm-fixture': { contextWindow: '262144' } }, { 'glm-fixture': { contextWindow: 4095 } },
+    { 'glm-fixture': { contextWindow: 10000001 } }, { 'glm-fixture': { contextWindow: 131072.5 } },
+    { 'glm-fixture': { contextWindow: Number.NaN } }, { 'glm-fixture': { contextWindow: Infinity } },
+    { 'glm-fixture': { autoCompactTokenLimit: 0 } }, { 'glm-fixture': { autoCompactTokenLimit: 1023 } },
+    { 'glm-fixture': { autoCompactTokenLimit: 124519 } }, { 'glm-fixture': { autoCompactTokenLimit: 80000.5 } },
+    { 'glm-fixture': { contextWindow: 4096, autoCompactTokenLimit: 3892 } },
+  ])('rejects invalid per-model context settings %j', (modelContextSettings) => {
+    expect(() => validateProfile({ ...apiProfile(), modelContextSettings } as unknown as SaveProfileInput, 'glm')).toThrow('INVALID_CONTEXT_SETTINGS');
+  });
+
   it('removes image overrides for models no longer included and normalizes a reset', () => {
     expect(validateProfile({ ...apiProfile(), imageInputOverrides: { 'glm-fixture': false, 'removed-model': true } }, 'glm').imageInputOverrides)
       .toEqual({ 'glm-fixture': false });

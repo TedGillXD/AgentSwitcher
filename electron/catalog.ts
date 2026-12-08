@@ -1,4 +1,4 @@
-import { availableDeepseekModels, modelAcceptsImages, profileModelReasoning, type ReasoningEffort } from '../shared/models';
+import { availableDeepseekModels, defaultContextWindow, EFFECTIVE_CONTEXT_WINDOW_PERCENT, modelAcceptsImages, profileModelReasoning, type ReasoningEffort } from '../shared/models';
 import type { ApiProfileConfig } from '../shared/types';
 
 const REASONING_DESCRIPTIONS: Record<ReasoningEffort, string> = {
@@ -54,7 +54,8 @@ export function codexModelCatalog(config: CodexApiProfile): string {
     const modelName = upstreamId === 'deepseek-flash' ? 'DeepSeek-Flash' : upstreamId === 'deepseek-v4-pro' ? 'DeepSeek-V4-Pro' : upstreamId;
     const deepseek = profile.preset === 'deepseek';
     const image = modelAcceptsImages(profile, upstreamId);
-    const contextWindow = deepseek && (upstreamId === 'deepseek-flash' || upstreamId === 'deepseek-v4-pro') ? 1048576 : 131072;
+    const contextSettings = profile.modelContextSettings && Object.hasOwn(profile.modelContextSettings, upstreamId) ? profile.modelContextSettings[upstreamId] : undefined;
+    const contextWindow = contextSettings?.contextWindow ?? defaultContextWindow(profile.preset, upstreamId);
     const sameNameIds = idsByName.get(profile.name)!;
     const configurationName = sameNameIds.length > 1 ? `${profile.name} (${sameNameIds.indexOf(profile.id) + 1})` : profile.name;
     return {
@@ -70,7 +71,7 @@ export function codexModelCatalog(config: CodexApiProfile): string {
       use_responses_lite: false, include_skills_usage_instructions: false,
       auto_review_model_override: null,
       context_window: contextWindow, max_context_window: contextWindow,
-      effective_context_window_percent: 95, auto_compact_token_limit: null,
+      effective_context_window_percent: EFFECTIVE_CONTEXT_WINDOW_PERCENT, auto_compact_token_limit: contextSettings?.autoCompactTokenLimit ?? null,
       comp_hash: '3000', reasoning_summary_format: 'experimental', default_reasoning_summary: 'none',
       default_reasoning_level: defaultEffort,
       supported_reasoning_levels: efforts.map((effort) => ({ effort, description: REASONING_DESCRIPTIONS[effort] })),

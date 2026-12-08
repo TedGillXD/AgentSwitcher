@@ -86,6 +86,23 @@ describe('generic API profile model catalog', () => {
     expect(modelAcceptsImages({ preset: 'deepseek', imageInputOverrides: Object.create({ 'deepseek-flash': false }) }, 'deepseek-flash')).toBe(true);
   });
 
+  it('keeps each model context window and compaction threshold scoped to its connection', () => {
+    const profile = {
+      id: 'custom', name: 'Custom', preset: 'custom' as const, baseUrl: 'https://custom.example/v1', protocol: 'auto' as const,
+      modelIds: ['large', 'small', 'automatic'], defaultModel: 'large',
+      modelContextSettings: {
+        large: { contextWindow: 262144, autoCompactTokenLimit: 220000 },
+        small: { autoCompactTokenLimit: 80000 },
+      },
+    };
+    const models = JSON.parse(profileModelCatalog(profile)).models;
+    expect(models[0]).toMatchObject({ slug: 'large', context_window: 262144, max_context_window: 262144, auto_compact_token_limit: 220000 });
+    expect(models[1]).toMatchObject({ slug: 'small', context_window: 131072, auto_compact_token_limit: 80000 });
+    expect(models[2]).toMatchObject({ slug: 'automatic', context_window: 131072, auto_compact_token_limit: null });
+    const otherConnection = JSON.parse(profileModelCatalog({ ...profile, id: 'other', modelContextSettings: undefined })).models;
+    expect(otherConnection[0]).toMatchObject({ slug: 'large', context_window: 131072, auto_compact_token_limit: null });
+  });
+
   it('includes only the selected profile models with its default first', () => {
     const models = JSON.parse(profileModelCatalog({
       id: 'kimi', name: 'Kimi', preset: 'kimi', baseUrl: 'https://kimi.example/v1', protocol: 'chat_completions',
@@ -121,15 +138,16 @@ it('distinguishes matching model and configuration names in the combined catalog
   ]);
 });
 
-it('keeps image support attached to the source profile and upstream ID in a combined catalog', () => {
+it('keeps image and context settings attached to the source profile and upstream ID in a combined catalog', () => {
   const members = ['first', 'second'].map((id, index) => codexApiProfile({
     id, name: id, preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',
     modelIds: ['shared-model'], defaultModel: 'shared-model', imageInputOverrides: { 'shared-model': index === 0 },
+    modelContextSettings: { 'shared-model': index === 0 ? { contextWindow: 262144, autoCompactTokenLimit: 220000 } : { autoCompactTokenLimit: 80000 } },
   }));
   const models = members.flatMap((member) => member.models.map((model) => ({ ...model, slug: `${member.id}/${model.slug}` })));
   const result = JSON.parse(codexModelCatalog({ id: ALL_API_PROFILE_ID, name: 'All APIs', models }));
   expect(result.models).toMatchObject([
-    { slug: 'first/shared-model', input_modalities: ['text', 'image'], supports_image_detail_original: false },
-    { slug: 'second/shared-model', input_modalities: ['text'], supports_image_detail_original: false },
+    { slug: 'first/shared-model', input_modalities: ['text', 'image'], supports_image_detail_original: false, context_window: 262144, auto_compact_token_limit: 220000 },
+    { slug: 'second/shared-model', input_modalities: ['text'], supports_image_detail_original: false, context_window: 131072, auto_compact_token_limit: 80000 },
   ]);
 });

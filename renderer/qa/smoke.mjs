@@ -31,7 +31,7 @@ let state = {
   settings: { language: 'zh-CN', codexHome: '', codexAppPath: '', deepseekBaseUrl: 'https://api.deepseek.com', deepseekModel: 'deepseek-flash', launchAtLogin: false, hideOnBlur: false },
   profiles, activeProfile: 'chatgpt', hasApiKey: true, encryptionAvailable: true,
   codexInstalled: true, codexRunning: true, detectedAppPath: 'C:\\Apps\\Codex.exe',
-  bridgeRunning: false, lastSwitchedAt: null, lastError: null,
+  bridgeRunning: false, primaryBridgeRunning: false, secondarySupported: true, secondaryInstance: null, lastSwitchedAt: null, lastError: null,
 };
 const snapshot = () => structuredClone(state);
 let updateState = {
@@ -52,7 +52,7 @@ const broadcast = async () => {
 const discovered = (endpoint) => endpoint.includes('unsupported') ? [] : endpoint.includes('bigmodel') ? ['glm-5.3', 'glm-5.2'] : endpoint.includes('moonshot') ? ['kimi-k3', 'kimi-k2.7-code'] : ['model-flash', 'model-pro'];
 
 async function noOverflow(page) {
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth || [...document.querySelectorAll('.content, .profile-card, .settings-section, .editor-scroll, .editor-save-bar, .manager-sidebar')].some((element) => element.scrollWidth > element.clientWidth + 1));
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth || [...document.querySelectorAll('.content, .profile-card, .secondary-instance, .settings-section, .editor-scroll, .editor-save-bar, .manager-sidebar')].some((element) => element.scrollWidth > element.clientWidth + 1));
   expect(overflow).toBe(false);
 }
 async function emptyBrowserStorage(page) { expect(await page.evaluate(() => localStorage.length)).toBe(0); }
@@ -108,19 +108,19 @@ try {
     }
     if (method === 'saveSettings') { state.settings = input; await broadcast(); return snapshot(); }
     if (method === 'saveProfile') {
-      if (input.id === state.activeProfile || state.activeProfile === 'all-api') throw new Error('PROFILE_IN_USE');
+      if (state.activeProfile === 'all-api' || state.secondaryInstance?.profileId === 'all-api' || input.id && (input.id === state.activeProfile || input.id === state.secondaryInstance?.profileId)) throw new Error('PROFILE_IN_USE');
       const ids = input.modelIds?.length ? input.modelIds : discovered(input.baseUrl);
       if (!ids.length) throw new Error('MODELS_REQUIRED');
       const id = input.id || `new-${nextId++}`;
       const previous = state.profiles.find((profile) => profile.id === id);
       if (input.apiKey) keys.set(id, input.apiKey); else if (input.clearApiKey) keys.delete(id);
       const reasoningEfforts = Object.keys(input.reasoningEfforts ?? {}).length ? input.reasoningEfforts : undefined;
-      const value = { ...previous, id, name: input.name, preset: input.preset, baseUrl: input.baseUrl.replace(/\/+$/, ''), protocol: input.protocol, modelIds: ids, defaultModel: input.defaultModel || ids[0], reasoningEfforts, hasApiKey: keys.has(id) };
+      const value = { ...previous, id, name: input.name, preset: input.preset, baseUrl: input.baseUrl.replace(/\/+$/, ''), protocol: input.protocol, modelIds: ids, defaultModel: input.defaultModel || ids[0], reasoningEfforts, imageInputOverrides: structuredClone(input.imageInputOverrides ?? previous?.imageInputOverrides ?? {}), modelContextSettings: structuredClone(input.modelContextSettings ?? previous?.modelContextSettings ?? {}), hasApiKey: keys.has(id) };
       state.profiles = previous ? state.profiles.map((profile) => profile.id === id ? value : profile) : [...state.profiles, value];
       await broadcast(); return snapshot();
     }
     if (method === 'deleteProfile') {
-      if (input === state.activeProfile || state.activeProfile === 'all-api') throw new Error('PROFILE_IN_USE');
+      if (input === state.activeProfile || state.activeProfile === 'all-api' || state.secondaryInstance?.profileId === 'all-api' || input === state.secondaryInstance?.profileId) throw new Error('PROFILE_IN_USE');
       state.profiles = state.profiles.filter((profile) => profile.id !== input); keys.delete(input);
       await broadcast(); return snapshot();
     }
@@ -131,8 +131,19 @@ try {
     if (method === 'switchProfile') {
       if (failSwitch) { failSwitch = false; throw new Error('APP_STOP_FAILED'); }
       if (input === 'all-api' && !state.profiles.some((profile) => profile.hasApiKey)) throw new Error('API_KEY_REQUIRED');
-      state = { ...state, activeProfile: input, bridgeRunning: input !== 'chatgpt', lastSwitchedAt: new Date().toISOString() };
+      state = { ...state, activeProfile: input, primaryBridgeRunning: input !== 'chatgpt', bridgeRunning: input !== 'chatgpt' || !!state.secondaryInstance?.bridgeRunning, lastSwitchedAt: new Date().toISOString() };
       await broadcast(); return { state: snapshot(), restarted: true };
+    }
+    if (method === 'startSecondaryInstance') {
+      if (state.secondaryInstance) throw new Error('SECONDARY_INSTANCE_RUNNING');
+      if (!state.secondarySupported) throw new Error('SECONDARY_STORE_UNSUPPORTED');
+      if (input === 'all-api' && !state.profiles.some((profile) => profile.hasApiKey)) throw new Error('API_KEY_REQUIRED');
+      state = { ...state, secondaryInstance: { profileId: input, running: true, bridgeRunning: input !== 'chatgpt', lastError: null }, bridgeRunning: state.primaryBridgeRunning || input !== 'chatgpt' };
+      await broadcast(); return snapshot();
+    }
+    if (method === 'stopSecondaryInstance') {
+      state = { ...state, secondaryInstance: null, bridgeRunning: state.primaryBridgeRunning };
+      await broadcast(); return snapshot();
     }
     if (method === 'restartCodex') return snapshot();
     if (method === 'chooseCodexApp') return 'C:\\Apps\\Codex.exe';
@@ -143,7 +154,7 @@ try {
   await context.addInitScript(() => {
     window.__stateListeners = []; window.__editListeners = []; window.__updateListeners = [];
     const invoke = (method) => (input) => window.__mockInvoke(method, input);
-    window.agentSwitcher = Object.fromEntries(['getState', 'saveSettings', 'saveProfile', 'deleteProfile', 'testConnection', 'switchProfile', 'restartCodex', 'chooseCodexApp', 'chooseCodexHome', 'openSettings', 'closeSettings', 'openConfigFolder', 'hideWindow', 'quit', 'getUpdateState', 'checkForUpdates', 'downloadUpdate', 'installUpdate', 'openUpdateRelease'].map((name) => [name, invoke(name)]));
+    window.agentSwitcher = Object.fromEntries(['getState', 'saveSettings', 'saveProfile', 'deleteProfile', 'testConnection', 'switchProfile', 'restartCodex', 'startSecondaryInstance', 'stopSecondaryInstance', 'chooseCodexApp', 'chooseCodexHome', 'openSettings', 'closeSettings', 'openConfigFolder', 'hideWindow', 'quit', 'getUpdateState', 'checkForUpdates', 'downloadUpdate', 'installUpdate', 'openUpdateRelease'].map((name) => [name, invoke(name)]));
     window.agentSwitcher.onStateChanged = (callback) => { window.__stateListeners.push(callback); return () => { window.__stateListeners = window.__stateListeners.filter((listener) => listener !== callback); }; };
     window.agentSwitcher.onEditProfile = (callback) => { window.__editListeners.push(callback); return () => { window.__editListeners = window.__editListeners.filter((listener) => listener !== callback); }; };
     window.agentSwitcher.onUpdateStateChanged = (callback) => { window.__updateListeners.push(callback); return () => { window.__updateListeners = window.__updateListeners.filter((listener) => listener !== callback); }; };
@@ -157,6 +168,100 @@ try {
   await expect(panel.getByText('可用配置 · 3', { exact: true })).toBeVisible();
   await expect(panel.locator('.switch-explainer')).toContainText('请在新聊天中使用目标配置；已有聊天保留原服务商。');
   await panel.screenshot({ path: path.join(output, 'profiles-zh.png') });
+
+  // The second desktop uses another configuration while the first stays active.
+  const independentCard = panel.locator('.profile-card').filter({ has: panel.getByRole('heading', { name: 'DeepSeek', exact: true }) });
+  const switchesBeforeSecondary = callCount('switchProfile');
+  await independentCard.getByRole('button', { name: '独立启动', exact: true }).click();
+  await expect(panel.getByRole('region', { name: '独立实例', exact: true })).toContainText('DeepSeek');
+  await expect(panel.getByRole('region', { name: '独立实例', exact: true })).toContainText('本地连接运行中');
+  expect(state.activeProfile).toBe('chatgpt');
+  expect(state.primaryBridgeRunning).toBe(false);
+  expect(state.bridgeRunning).toBe(true);
+  expect(callCount('switchProfile')).toBe(switchesBeforeSecondary);
+  for (const button of await panel.getByRole('button', { name: '独立启动', exact: true }).all()) await expect(button).toBeDisabled();
+  const independentEditor = await context.newPage();
+  await independentEditor.setViewportSize({ width: 960, height: 760 });
+  try {
+    await independentEditor.goto(`${url}/?window=settings&profile=deepseek`);
+    await expect(independentEditor.getByLabel('API 地址', { exact: true })).toBeDisabled();
+    await expect(independentEditor.getByRole('button', { name: '删除配置', exact: true })).toBeDisabled();
+    await expect(independentEditor.getByText(/此配置正由独立实例使用/)).toBeVisible();
+  } finally { await independentEditor.close(); }
+  await panel.setViewportSize({ width: 340, height: 500 });
+  await noOverflow(panel);
+  await panel.screenshot({ path: path.join(output, 'secondary-compact-zh.png') });
+  await panel.getByRole('button', { name: '停止独立实例', exact: true }).click();
+  await expect(panel.getByRole('alertdialog')).toContainText('运行中的任务会中断');
+  await panel.getByRole('button', { name: '取消', exact: true }).click();
+  expect(callCount('stopSecondaryInstance')).toBe(0);
+  await panel.getByRole('button', { name: '切换语言', exact: true }).click();
+  await expect(panel.getByRole('region', { name: 'Independent instance', exact: true })).toBeVisible();
+  await noOverflow(panel);
+  await panel.getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+  await expect(panel.getByRole('alertdialog')).toContainText('running tasks will be interrupted');
+  await panel.getByRole('alertdialog').getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+  await expect(panel.getByRole('region', { name: 'Independent instance', exact: true })).toHaveCount(0);
+  expect(state.activeProfile).toBe('chatgpt');
+  expect(state.bridgeRunning).toBe(false);
+  const nativeCard = panel.locator('.profile-card').filter({ has: panel.getByRole('heading', { name: 'ChatGPT', exact: true }) });
+  await expect(nativeCard).toContainText('may require a separate sign-in');
+  await nativeCard.getByRole('button', { name: 'Launch separately', exact: true }).click();
+  await expect(panel.getByRole('status')).toContainText('Sign in within its window if needed');
+  await panel.getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+  await panel.getByRole('alertdialog').getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+  // An aggregate independent instance has a translated name and locks every API editor.
+  const aggregateSecondaryCard = panel.locator('.profile-card').filter({ has: panel.getByRole('heading', { name: 'All third-party APIs', exact: true }) });
+  await aggregateSecondaryCard.getByRole('button', { name: 'Launch separately', exact: true }).click();
+  await expect(panel.locator('.secondary-instance-name')).toHaveText('All third-party APIs');
+  expect(state.activeProfile).toBe('chatgpt');
+  expect(state.secondaryInstance.profileId).toBe('all-api');
+  expect(state.primaryBridgeRunning).toBe(false);
+  expect(state.bridgeRunning).toBe(true);
+  const aggregateEditor = await context.newPage();
+  await aggregateEditor.setViewportSize({ width: 960, height: 760 });
+  try {
+    await aggregateEditor.goto(`${url}/?window=settings&profile=deepseek`);
+    await expect(aggregateEditor.getByText(/The independent instance is using all third-party APIs/)).toBeVisible();
+    await expect(aggregateEditor.getByRole('button', { name: 'Add configuration', exact: true })).toBeDisabled();
+    await expect(aggregateEditor.locator('.sidebar-active-dot')).toHaveCount(state.profiles.length);
+    await expect(panel.locator('.add-profile-panel')).toBeDisabled();
+    await aggregateEditor.goto(`${url}/?window=settings`);
+    await expect(aggregateEditor.getByLabel('API base URL', { exact: true })).toBeDisabled();
+    await expect(aggregateEditor.getByRole('button', { name: 'Save configuration', exact: true })).toBeDisabled();
+    for (const id of ['deepseek', 'glm-personal']) {
+      await aggregateEditor.goto(`${url}/?window=settings&profile=${id}`);
+      await expect(aggregateEditor.getByLabel('API base URL', { exact: true })).toBeDisabled();
+      await expect(aggregateEditor.getByLabel('Context window (tokens)', { exact: true })).toBeDisabled();
+      await expect(aggregateEditor.getByLabel('Auto-compaction threshold (tokens)', { exact: true })).toBeDisabled();
+      await expect(aggregateEditor.getByRole('button', { name: 'Delete configuration', exact: true })).toBeDisabled();
+    }
+    await aggregateEditor.getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+    await aggregateEditor.getByRole('alertdialog').getByRole('button', { name: 'Stop independent instance', exact: true }).click();
+    await expect(aggregateEditor.getByLabel('Context window (tokens)', { exact: true })).toBeEnabled();
+    await expect(aggregateEditor.getByRole('button', { name: 'Add configuration', exact: true })).toBeEnabled();
+    await expect(aggregateEditor.locator('.sidebar-active-dot')).toHaveCount(0);
+    await expect(panel.getByRole('region', { name: 'Independent instance', exact: true })).toHaveCount(0);
+    expect(state.activeProfile).toBe('chatgpt');
+    expect(state.bridgeRunning).toBe(false);
+    // Context capacities belong to the endpoint. A trailing slash keeps them; changing hosts clears them.
+    await aggregateEditor.getByLabel('Context window (tokens)', { exact: true }).fill('200000');
+    await aggregateEditor.getByLabel('Auto-compaction threshold (tokens)', { exact: true }).fill('170000');
+    const currentEndpoint = await aggregateEditor.getByLabel('API base URL', { exact: true }).inputValue();
+    await aggregateEditor.getByLabel('API base URL', { exact: true }).fill(`${currentEndpoint}/`);
+    await expect(aggregateEditor.getByLabel('Context window (tokens)', { exact: true })).toHaveValue('200000');
+    await aggregateEditor.getByLabel('API base URL', { exact: true }).fill('https://different-context.example/v1');
+    await expect(aggregateEditor.getByLabel('Context window (tokens)', { exact: true })).toHaveValue('');
+    await expect(aggregateEditor.getByLabel('Auto-compaction threshold (tokens)', { exact: true })).toHaveValue('');
+  } finally { await aggregateEditor.close(); }
+  state = { ...state, secondarySupported: false }; await broadcast();
+  await expect(panel.locator('.secondary-intro')).toContainText('Microsoft Store');
+  for (const button of await panel.getByRole('button', { name: 'Launch separately', exact: true }).all()) await expect(button).toBeDisabled();
+  state = { ...state, secondarySupported: true }; await broadcast();
+  await panel.setViewportSize({ width: 460, height: 740 });
+  await panel.getByRole('button', { name: 'Change language', exact: true }).click();
+  await expect(panel.locator('html')).toHaveAttribute('lang', 'zh-CN');
+
   await panel.getByRole('button', { name: '管理配置', exact: true }).click();
   await expect.poll(() => Boolean(manager)).toBe(true);
   await expect(manager.getByRole('heading', { name: '新建 API 配置', exact: true })).toBeVisible();
@@ -171,17 +276,69 @@ try {
   await expect(manager.getByText(/连接成功/)).toBeVisible();
   await manager.getByRole('button', { name: '高级选项', exact: true }).click();
   await manager.getByLabel('默认模型', { exact: true }).selectOption('glm-5.2');
+  // Each model keeps its own context settings, and invalid budgets block saving.
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.3');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveAttribute('placeholder', '131072');
+  await manager.getByLabel('上下文窗口（tokens）', { exact: true }).fill('262144');
+  await manager.getByLabel('自动压缩阈值（tokens）', { exact: true }).fill('220000');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.2');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('');
+  await manager.getByLabel('上下文窗口（tokens）', { exact: true }).fill('200000');
+  await manager.getByLabel('自动压缩阈值（tokens）', { exact: true }).fill('195000');
+  await expect(manager.getByRole('alert')).toContainText('压缩阈值');
+  await expect(manager.getByRole('button', { name: '保存配置', exact: true })).toBeDisabled();
+  await manager.getByLabel('自动压缩阈值（tokens）', { exact: true }).fill('170000');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.3');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('262144');
   await manager.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(manager.getByText('配置已保存。', { exact: true })).toBeVisible();
   await expect(manager.getByLabel('API Key', { exact: true })).toHaveValue('');
   await expect(panel.locator('.profile-card')).toHaveCount(6);
   expect(state.profiles.at(-1).modelIds).toEqual(['glm-5.3', 'glm-5.2']);
   expect(state.profiles.at(-1).defaultModel).toBe('glm-5.2');
+  expect(state.profiles.at(-1).modelContextSettings).toEqual({
+    'glm-5.3': { contextWindow: 262144, autoCompactTokenLimit: 220000 },
+    'glm-5.2': { contextWindow: 200000, autoCompactTokenLimit: 170000 },
+  });
+  // Reopening reads saved overrides rather than sharing values across models.
+  await selectSidebar('DeepSeek');
+  await selectSidebar('GLM · 工作');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.2');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('200000');
+  await expect(manager.getByLabel('自动压缩阈值（tokens）', { exact: true })).toHaveValue('170000');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.3');
+  await expect(manager.getByLabel('自动压缩阈值（tokens）', { exact: true })).toHaveValue('220000');
+  await manager.locator('.context-section').scrollIntoViewIfNeeded();
+  await noOverflow(manager);
+  await manager.screenshot({ path: path.join(output, 'manager-context-zh.png') });
+  await manager.getByRole('button', { name: '恢复此模型默认值', exact: true }).click();
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('');
+  await expect(manager.getByLabel('自动压缩阈值（tokens）', { exact: true })).toHaveValue('');
+  await manager.getByRole('button', { name: '保存配置', exact: true }).click();
+  await expect(manager.getByRole('button', { name: '保存配置', exact: true })).toBeDisabled();
+  expect(state.profiles.at(-1).modelContextSettings).toEqual({ 'glm-5.2': { contextWindow: 200000, autoCompactTokenLimit: 170000 } });
+  // Removing a model also removes its overrides; adding it back starts with defaults.
+  await manager.getByRole('button', { name: '高级选项', exact: true }).click();
+  await manager.getByLabel('可用模型', { exact: true }).fill('glm-5.2');
+  await manager.getByLabel('可用模型', { exact: true }).fill('glm-5.3\nglm-5.2');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.3');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('');
+  // Valid model IDs matching Object.prototype names must behave like ordinary models.
+  await manager.getByLabel('可用模型', { exact: true }).fill('glm-5.3\nglm-5.2\nconstructor');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('constructor');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('');
+  await expect(manager.getByRole('button', { name: '保存配置', exact: true })).toBeEnabled();
+  await manager.getByLabel('上下文窗口（tokens）', { exact: true }).fill('300000');
+  await manager.getByLabel('自动压缩阈值（tokens）', { exact: true }).fill('250000');
+  await manager.getByLabel('要配置的模型', { exact: true }).selectOption('glm-5.2');
+  await expect(manager.getByLabel('上下文窗口（tokens）', { exact: true })).toHaveValue('200000');
+  await manager.getByLabel('可用模型', { exact: true }).fill('glm-5.3\nglm-5.2');
   await manager.getByLabel('配置名称', { exact: false }).fill('GLM Team');
   await manager.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(manager.getByRole('heading', { name: 'GLM Team', exact: true })).toBeVisible();
   expect(calls.filter((call) => call.method === 'saveProfile').at(-1).input.apiKey).toBeUndefined();
   expect(keys.get(state.profiles.at(-1).id)).toBe('mock-secret-never-persisted');
+  expect(state.profiles.at(-1).modelContextSettings).toEqual({ 'glm-5.2': { contextWindow: 200000, autoCompactTokenLimit: 170000 } });
   await manager.screenshot({ path: path.join(output, 'manager-profile-zh.png') });
 
   // URL + key is enough for a custom endpoint with model discovery.
@@ -324,6 +481,10 @@ try {
   await expect(panel.locator('.add-profile-panel')).toBeDisabled();
   await panel.getByRole('button', { name: 'View DeepSeek', exact: true }).click();
   await expect(manager.getByText(/All third-party APIs are active/)).toBeVisible();
+  await expect(manager.getByLabel('Model to configure', { exact: true })).toBeDisabled();
+  await expect(manager.getByLabel('Context window (tokens)', { exact: true })).toBeDisabled();
+  await expect(manager.getByLabel('Auto-compaction threshold (tokens)', { exact: true })).toBeDisabled();
+  await expect(manager.getByRole('button', { name: 'Reset this model', exact: true })).toBeDisabled();
   await expect(manager.getByLabel('API base URL', { exact: true })).toBeDisabled();
   await expect(manager.getByRole('button', { name: 'Add configuration', exact: true })).toBeDisabled();
   await expect(manager.getByRole('button', { name: 'Delete configuration', exact: true })).toBeDisabled();
@@ -349,6 +510,8 @@ try {
   await panel.getByRole('button', { name: 'Edit DeepSeek', exact: true }).click();
   await expect(manager.getByText(/This configuration is in use/)).toBeVisible();
   await expect(manager.getByLabel('API base URL', { exact: true })).toBeDisabled();
+  await expect(manager.getByLabel('Context window (tokens)', { exact: true })).toBeDisabled();
+  await expect(manager.getByLabel('Auto-compaction threshold (tokens)', { exact: true })).toBeDisabled();
   await expect(manager.getByRole('button', { name: 'Delete configuration', exact: true })).toBeDisabled();
   state = { ...state, platform: 'darwin' }; await broadcast();
   await manager.getByRole('button', { name: 'Switch to ChatGPT', exact: true }).click();

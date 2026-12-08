@@ -5,7 +5,7 @@ import {
   LockKeyhole, Pencil, Plus, Power, RefreshCw, Settings2, ShieldCheck, Sparkles,
   Terminal, Trash2, X, Zap,
 } from 'lucide-react';
-import { ALL_API_PROFILE_ID, modelAcceptsImages, REASONING_EFFORTS, type ReasoningEffort } from '../../shared/models';
+import { ALL_API_PROFILE_ID, defaultContextWindow, maxAutoCompactTokenLimit, MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW, MIN_AUTO_COMPACT_TOKEN_LIMIT, modelAcceptsImages, REASONING_EFFORTS, type ReasoningEffort } from '../../shared/models';
 import type { ApiProfile, ApiProtocol, ApiUsageStats, ApiUsageTotals, AppState, ConnectionResult, Language, ProviderPreset, SaveProfileInput, Settings, UpdateState } from '../../shared/types';
 import { PROVIDER_PRESETS } from '../../shared/provider-presets';
 import { translator, type Translate } from './i18n';
@@ -29,7 +29,7 @@ const previewState: AppState = {
 };
 
 type Notice = { kind: 'success' | 'error'; text: string };
-type Confirmation = { kind: 'switch'; id: string; name: string } | { kind: 'restart' | 'quit' } |
+type Confirmation = { kind: 'switch'; id: string; name: string } | { kind: 'restart' | 'quit' | 'stop-secondary' } |
   { kind: 'delete'; profile: ApiProfile; onDeleted: (state: AppState) => void } |
   { kind: 'discard'; next: () => void };
 interface Controller {
@@ -126,6 +126,7 @@ function App() {
       applyState(result.state); report({ kind: 'success', text: t(result.state.platform === 'darwin' ? 'switchedMac' : 'switched', { name: action.name }) });
     });
     if (action.kind === 'restart') await run('restart', async () => { applyState(await api!.restartCodex()); report({ kind: 'success', text: t('restarted') }); });
+    if (action.kind === 'stop-secondary') await run('stop-secondary', async () => { applyState(await api!.stopSecondaryInstance()); report({ kind: 'success', text: t('secondaryStopped') }); });
     if (action.kind === 'quit') await runWindowAction(() => api!.quit(true));
     if (action.kind === 'delete') await run('delete', async () => {
       const next = await api!.deleteProfile(action.profile.id);
@@ -160,12 +161,29 @@ function Panel({ controller: c }: { controller: Controller }) {
   const allApiBusy = c.busy === `switch:${ALL_API_PROFILE_ID}`;
   const availableApiCount = profiles.filter((profile) => profile.hasApiKey).length;
   const activeApi = allApiActive || profiles.some((profile) => profile.id === state.activeProfile);
+  const primaryBridgeRunning = state.primaryBridgeRunning ?? state.bridgeRunning;
+  const secondary = state.secondaryInstance;
+  const allApiInUse = allApiActive || secondary?.profileId === ALL_API_PROFILE_ID;
+  const secondaryName = secondary?.profileId === 'chatgpt' ? 'ChatGPT' : secondary?.profileId === ALL_API_PROFILE_ID ? t('allApis') : profiles.find((profile) => profile.id === secondary?.profileId)?.name ?? secondary?.profileId;
+  const startSecondary = (id: string, name: string) => void c.run(`secondary:${id}`, async () => {
+    c.setState(await api!.startSecondaryInstance(id));
+    c.report({ kind: 'success', text: t(id === 'chatgpt' ? 'secondaryStartedNative' : 'secondaryStarted', { name }) });
+  });
+  const launchButton = (id: string, name: string, ready = true) => <button className="button secondary profile-secondary-launch" disabled={c.disabled || !state.codexInstalled || state.secondarySupported === false || !!secondary || !ready} title={!state.codexInstalled ? t('appMissing') : state.secondarySupported === false ? t('secondaryUnsupported') : secondary ? t('secondaryAlreadyOpen') : t('secondaryLaunchHint')} onClick={() => startSecondary(id, name)}>{c.busy === `secondary:${id}` ? <LoaderCircle size={13} className="spin" /> : <Layers3 size={13} />}{c.busy === `secondary:${id}` ? t('secondaryStarting') : t('secondaryLaunch')}</button>;
   const openManager = (id?: string) => void c.run('manage', () => api!.openSettings(id));
   const switched = state.lastSwitchedAt ? new Intl.DateTimeFormat(state.settings.language, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(state.lastSwitchedAt)) : null;
   return <>
     <div className="panel-toolbar"><span><Zap size={15} />{t('profiles')}</span><button className="text-button" disabled={c.disabled} onClick={() => openManager()}><Settings2 size={14} />{t('manage')}<ChevronRight size={13} /></button></div>
     <main className="content panel-content">
       <section className="workspace-panel"><div className="workspace-icon"><Terminal size={24} strokeWidth={1.6} /><span /></div><div className="workspace-info"><h1>{t('workspace')}</h1><p>{t('tagline')}</p></div><span className={`status-pill ${state.codexRunning ? 'running' : ''}`}><span className="status-dot" />{!state.codexInstalled ? t('notDetected') : state.codexRunning ? t('running') : t('stopped')}</span></section>
+      <div className="secondary-intro"><span className="experimental-badge">{t('experimental')}</span><p>{t(state.codexInstalled && state.secondarySupported === false ? 'secondaryUnsupported' : 'secondaryCompatibility')}</p></div>
+      {secondary && <section className="secondary-instance" aria-label={t('secondaryInstance')}>
+        <div className="secondary-instance-heading"><Layers3 size={15} /><h2>{t('secondaryInstance')}</h2><span className={`status-pill ${secondary.running ? 'running' : ''}`}><span className="status-dot" />{t(secondary.running ? 'running' : 'stopped')}</span></div>
+        <p className="secondary-instance-name">{secondaryName}</p>
+        {secondary.profileId !== 'chatgpt' && <p className={`secondary-connection ${secondary.bridgeRunning ? 'online' : ''}`}><span className={`tiny-dot ${secondary.bridgeRunning ? 'green' : 'amber'}`} />{t(secondary.bridgeRunning ? 'bridgeActive' : 'bridgeOffline')}</p>}
+        {secondary.lastError && <p className="secondary-instance-error" role="alert"><CircleAlert size={13} />{friendlyError(secondary.lastError, state.settings.language)}</p>}
+        <button className="button secondary secondary-stop" disabled={c.disabled} onClick={() => c.confirm({ kind: 'stop-secondary' })}>{c.busy === 'stop-secondary' ? <LoaderCircle size={13} className="spin" /> : <Power size={13} />}{t(c.busy === 'stop-secondary' ? 'secondaryStopping' : 'secondaryStop')}</button>
+      </section>}
       <div className="section-heading"><h2>{t('activeConfiguration')}</h2></div>
       {state.activeProfile === 'external' && <div className="external-note"><CircleDot size={15} /><div><strong>{t('external')}</strong><p>{t('externalHint')}</p></div></div>}
       <div className="profile-list">
@@ -173,6 +191,7 @@ function Panel({ controller: c }: { controller: Controller }) {
           <div className="profile-topline"><ProviderIcon preset="chatgpt" /><div className="profile-identity"><h3>ChatGPT</h3><p>{t('accountSignIn')}</p></div>{state.activeProfile === 'chatgpt' && <ActiveBadge t={t} />}</div>
           <p className="profile-description">{t('chatgptDescription')}</p>
           <div className="profile-bottom"><span className="profile-meta"><span className="tiny-dot green" />{t('nativeLogin')}</span>{state.activeProfile === 'chatgpt' ? <CheckCheck size={18} className="current-check" /> : <button className="button profile-switch" disabled={c.disabled || !state.codexInstalled} onClick={() => c.confirm({ kind: 'switch', id: 'chatgpt', name: 'ChatGPT' })}>{t('switch')}<ArrowRight size={14} /></button>}</div>
+          {launchButton('chatgpt', 'ChatGPT')}<p className="secondary-login-hint">{t('secondaryLoginHint')}</p>
         </section>
         <section className={`profile-card ${allApiActive ? 'is-active' : ''}`}>
           <div className="profile-topline">
@@ -189,20 +208,22 @@ function Panel({ controller: c }: { controller: Controller }) {
               </button>
             ) : <button className="button profile-setup" disabled={c.disabled} onClick={() => openManager()}>{t('setUp')}<ChevronRight size={14} /></button>}
           </div>
+          {launchButton(ALL_API_PROFILE_ID, t('allApis'), availableApiCount > 0 && state.encryptionAvailable)}
         </section>
       </div>
-      {activeApi && <div className={`bridge-note ${state.bridgeRunning ? '' : 'offline'}`}><span className={`tiny-dot ${state.bridgeRunning ? 'green' : 'amber'}`} /><div><strong>{t(state.bridgeRunning ? 'bridgeActive' : 'bridgeOffline')}</strong><p>{t('bridgeHint')}</p></div></div>}
+      {activeApi && <div className={`bridge-note ${primaryBridgeRunning ? '' : 'offline'}`}><span className={`tiny-dot ${primaryBridgeRunning ? 'green' : 'amber'}`} /><div><strong>{t(primaryBridgeRunning ? 'bridgeActive' : 'bridgeOffline')}</strong><p>{t('bridgeHint')}</p></div></div>}
       {profiles.length > 0 && <section className="individual-profiles">
         <div className="section-heading"><h2>{t('individualApis')}</h2></div>
         <div className="profile-list">
           {profiles.map((profile) => <section key={profile.id} className={`profile-card ${state.activeProfile === profile.id ? 'is-active' : ''}`}>
-            <div className="profile-topline"><ProviderIcon preset={profile.preset} /><div className="profile-identity"><h3>{profile.name}</h3><p title={profile.baseUrl}>{host(profile.baseUrl)}</p></div>{state.activeProfile === profile.id && <ActiveBadge t={t} />}<button className="icon-button profile-edit" aria-label={t(allApiActive ? 'viewNamed' : 'editNamed', { name: profile.name })} title={t(allApiActive ? 'viewNamed' : 'editNamed', { name: profile.name })} disabled={c.disabled} onClick={() => openManager(profile.id)}>{allApiActive ? <Eye size={13} /> : <Pencil size={13} />}</button></div>
+            <div className="profile-topline"><ProviderIcon preset={profile.preset} /><div className="profile-identity"><h3>{profile.name}</h3><p title={profile.baseUrl}>{host(profile.baseUrl)}</p></div>{state.activeProfile === profile.id && <ActiveBadge t={t} />}<button className="icon-button profile-edit" aria-label={t(allApiInUse ? 'viewNamed' : 'editNamed', { name: profile.name })} title={t(allApiInUse ? 'viewNamed' : 'editNamed', { name: profile.name })} disabled={c.disabled} onClick={() => openManager(profile.id)}>{allApiInUse ? <Eye size={13} /> : <Pencil size={13} />}</button></div>
             <div className="profile-models" title={profile.modelIds.join(', ')}>{profile.modelIds.slice(0, 3).map((model) => <span key={model}>{model}</span>)}{profile.modelIds.length > 3 && <span>+{profile.modelIds.length - 3}</span>}{!profile.modelIds.length && <em>{t('discoverAutomatically')}</em>}</div>
-            <div className="profile-bottom"><span className={`profile-meta ${profile.hasApiKey ? '' : 'muted'}`}>{profile.hasApiKey ? <><KeyRound size={12} />{t('keySaved')}</> : <><span className="tiny-dot amber" />{t('keyRequired')}</>}</span>{state.activeProfile === profile.id ? <CheckCheck size={18} className="current-check" /> : profile.hasApiKey ? <button className="button profile-switch" disabled={c.disabled || !state.codexInstalled || !state.encryptionAvailable} onClick={() => c.confirm({ kind: 'switch', id: profile.id, name: profile.name })}>{c.busy === `switch:${profile.id}` ? <LoaderCircle size={13} className="spin" /> : null}{c.busy === `switch:${profile.id}` ? t('switching') : t('switch')}<ArrowRight size={14} /></button> : <button className="button profile-setup" disabled={c.disabled || allApiActive} onClick={() => openManager(profile.id)}>{t('setUp')}<ChevronRight size={14} /></button>}</div>
+            <div className="profile-bottom"><span className={`profile-meta ${profile.hasApiKey ? '' : 'muted'}`}>{profile.hasApiKey ? <><KeyRound size={12} />{t('keySaved')}</> : <><span className="tiny-dot amber" />{t('keyRequired')}</>}</span>{state.activeProfile === profile.id ? <CheckCheck size={18} className="current-check" /> : profile.hasApiKey ? <button className="button profile-switch" disabled={c.disabled || !state.codexInstalled || !state.encryptionAvailable} onClick={() => c.confirm({ kind: 'switch', id: profile.id, name: profile.name })}>{c.busy === `switch:${profile.id}` ? <LoaderCircle size={13} className="spin" /> : null}{c.busy === `switch:${profile.id}` ? t('switching') : t('switch')}<ArrowRight size={14} /></button> : <button className="button profile-setup" disabled={c.disabled || allApiInUse} onClick={() => openManager(profile.id)}>{t('setUp')}<ChevronRight size={14} /></button>}</div>
+            {profile.hasApiKey && launchButton(profile.id, profile.name, state.encryptionAvailable)}
           </section>)}
         </div>
       </section>}
-      <button className="add-profile-panel" disabled={c.disabled || allApiActive} onClick={() => openManager('new')}><Plus size={16} /><span>{t('addProfile')}</span><span className="add-profile-brands">GLM / Kimi / API</span></button>
+      <button className="add-profile-panel" disabled={c.disabled || allApiInUse} onClick={() => openManager('new')}><Plus size={16} /><span>{t('addProfile')}</span><span className="add-profile-brands">GLM / Kimi / API</span></button>
       {!state.codexInstalled && <button className="setup-note" disabled={c.disabled} onClick={() => openManager('general')}><CircleAlert size={15} /><span>{t('appMissing')}</span><ChevronRight size={14} /></button>}
       <p className="switch-explainer"><RefreshCw size={13} /><span>{t('switchInfo')}</span></p>
       <div className="quick-actions"><button className="quick-action" disabled={c.disabled || !state.codexInstalled} onClick={() => c.confirm({ kind: 'restart' })}>{c.busy === 'restart' ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}<span>{c.busy === 'restart' ? t('restarting') : t('restart')}</span></button><span className="action-divider" /><button className="quick-action" disabled={c.disabled} onClick={() => void c.run('folder', () => api!.openConfigFolder())}><FolderOpen size={15} /><span>{t('openConfig')}</span></button></div>
@@ -228,9 +249,9 @@ function Manager({ controller: c }: { controller: Controller }) {
   return <div className="manager-layout">
     <aside className="manager-sidebar">
       <div className="sidebar-heading"><h1>{t('manager')}</h1><p>{t('managerSubtitle')}</p></div>
-      <button className="button add-profile-sidebar" disabled={!!c.busy || state.activeProfile === ALL_API_PROFILE_ID} onClick={() => select('new')}><Plus size={15} />{t('addProfile')}</button>
+      <button className="button add-profile-sidebar" disabled={!!c.busy || state.activeProfile === ALL_API_PROFILE_ID || state.secondaryInstance?.profileId === ALL_API_PROFILE_ID} onClick={() => select('new')}><Plus size={15} />{t('addProfile')}</button>
       <div className="sidebar-section-label">{t('apiProfiles')}<span>{profiles.length}</span></div>
-      <nav className="profile-navigation" aria-label={t('apiProfiles')}>{profiles.map((profile) => <button key={profile.id} className={selection === profile.id ? 'selected' : ''} disabled={!!c.busy} onClick={() => select(profile.id)}><ProviderIcon preset={profile.preset} small /><span><strong>{profile.name}</strong><small>{host(profile.baseUrl)}</small></span>{state.activeProfile === profile.id && <span className="sidebar-active-dot" title={t('current')} />}</button>)}</nav>
+      <nav className="profile-navigation" aria-label={t('apiProfiles')}>{profiles.map((profile) => <button key={profile.id} className={selection === profile.id ? 'selected' : ''} disabled={!!c.busy} onClick={() => select(profile.id)}><ProviderIcon preset={profile.preset} small /><span><strong>{profile.name}</strong><small>{host(profile.baseUrl)}</small></span>{(state.activeProfile === profile.id || state.secondaryInstance?.profileId === profile.id || state.secondaryInstance?.profileId === ALL_API_PROFILE_ID) && <span className="sidebar-active-dot" title={t('current')} />}</button>)}</nav>
       <nav className="manager-navigation" aria-label={t('settings')}>
         <button className={selection === usageSelection ? 'selected' : ''} aria-current={selection === usageSelection ? 'page' : undefined} disabled={!!c.busy} onClick={() => select(usageSelection)}><ChartNoAxesColumn size={16} />{t('apiUsage')}<ChevronRight size={13} /></button>
         <button className={selection === 'general' ? 'selected' : ''} aria-current={selection === 'general' ? 'page' : undefined} disabled={!!c.busy} onClick={() => select('general')}><Settings2 size={16} />{t('general')}<ChevronRight size={13} /></button>
@@ -321,17 +342,37 @@ function ApiUsage({ controller: c }: { controller: Controller }) {
   </section>;
 }
 
+interface ContextDraft { contextWindow: string; autoCompactTokenLimit: string }
+function contextDraft(profile?: ApiProfile): Record<string, ContextDraft> {
+  return Object.fromEntries(Object.entries(profile?.modelContextSettings ?? {}).map(([model, values]) => [model, {
+    contextWindow: values.contextWindow?.toString() ?? '', autoCompactTokenLimit: values.autoCompactTokenLimit?.toString() ?? '',
+  }]));
+}
+function keepContextModels(settings: ProfileDraft['modelContextSettings'], models: string[]): ProfileDraft['modelContextSettings'] {
+  return Object.fromEntries(Object.entries(settings).filter(([model]) => models.includes(model)));
+}
+function ownContext(settings: ProfileDraft['modelContextSettings'], model: string): ContextDraft | undefined {
+  return Object.hasOwn(settings, model) ? settings[model] : undefined;
+}
+function invalidContext(draft: ProfileDraft, model: string): boolean {
+  const values = ownContext(draft.modelContextSettings, model);
+  if (!values) return false;
+  const window = values.contextWindow === '' ? defaultContextWindow(draft.preset, model) : Number(values.contextWindow);
+  return (values.contextWindow !== '' && (!/^\d+$/.test(values.contextWindow) || !Number.isSafeInteger(window) || window < MIN_CONTEXT_WINDOW || window > MAX_CONTEXT_WINDOW)) ||
+    (values.autoCompactTokenLimit !== '' && (!/^\d+$/.test(values.autoCompactTokenLimit) || !Number.isSafeInteger(Number(values.autoCompactTokenLimit)) || Number(values.autoCompactTokenLimit) < MIN_AUTO_COMPACT_TOKEN_LIMIT || Number(values.autoCompactTokenLimit) > maxAutoCompactTokenLimit(window)));
+}
 interface ProfileDraft {
   name: string; preset: ProviderPreset; baseUrl: string; protocol: ApiProtocol; modelsText: string; defaultModel: string;
   reasoningEfforts: NonNullable<ApiProfile['reasoningEfforts']>;
   imageInputOverrides: NonNullable<ApiProfile['imageInputOverrides']>;
+  modelContextSettings: Record<string, ContextDraft>;
 }
 function profileDraft(profile?: ApiProfile): ProfileDraft {
   return profile ? {
     name: profile.name, preset: profile.preset, baseUrl: profile.baseUrl, protocol: profile.protocol,
     modelsText: profile.modelIds.join('\n'), defaultModel: profile.defaultModel, reasoningEfforts: profile.reasoningEfforts ?? {},
-    imageInputOverrides: profile.imageInputOverrides ?? {},
-  } : { name: '', preset: 'custom', baseUrl: '', protocol: 'auto', modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {} };
+    imageInputOverrides: profile.imageInputOverrides ?? {}, modelContextSettings: contextDraft(profile),
+  } : { name: '', preset: 'custom', baseUrl: '', protocol: 'auto', modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {}, modelContextSettings: {} };
 }
 function modelIds(text: string): string[] { return [...new Set(text.split(/[\s,]+/).map((model) => model.trim()).filter(Boolean))]; }
 
@@ -343,19 +384,27 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
   const [showKey, setShowKey] = useState(false);
   const [clearKey, setClearKey] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const [contextModel, setContextModel] = useState(profile?.defaultModel ?? '');
   const [reasoningModelChoice, setReasoningModelChoice] = useState('');
   const [imageModelChoice, setImageModelChoice] = useState('');
   const [connection, setConnection] = useState<ConnectionResult | null>(null);
   const dirty = JSON.stringify(draft) !== baseline || !!key || clearKey;
   const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
   const allApiActive = state.activeProfile === ALL_API_PROFILE_ID;
-  const active = allApiActive || state.activeProfile === profile?.id;
+  const allApiInSecondary = state.secondaryInstance?.profileId === ALL_API_PROFILE_ID;
+  const activeInSecondary = allApiInSecondary || Boolean(profile && state.secondaryInstance?.profileId === profile.id);
+  const active = allApiActive || Boolean(profile && state.activeProfile === profile.id) || activeInSecondary;
   const models = modelIds(draft.modelsText);
   const reasoningModel = models.includes(reasoningModelChoice) ? reasoningModelChoice : draft.defaultModel || models[0] || '';
   const imageModel = models.includes(imageModelChoice) ? imageModelChoice : draft.defaultModel || models[0] || '';
   const selectedEfforts = Object.hasOwn(draft.reasoningEfforts, reasoningModel) ? draft.reasoningEfforts[reasoningModel] ?? [] : [];
+  const selectedContextModel = models.includes(contextModel) ? contextModel : models.includes(draft.defaultModel) ? draft.defaultModel : models[0] ?? '';
+  const contextValues = ownContext(draft.modelContextSettings, selectedContextModel) ?? { contextWindow: '', autoCompactTokenLimit: '' };
+  const defaultWindow = defaultContextWindow(draft.preset, selectedContextModel);
+  const currentWindow = contextValues.contextWindow === '' ? defaultWindow : Number(contextValues.contextWindow);
+  const invalidContextModel = models.find((model) => invalidContext(draft, model));
   const keyAvailable = Boolean(key.trim() || profile?.hasApiKey && !clearKey);
-  const valid = !!draft.baseUrl.trim() && (keyAvailable || !!profile && clearKey) && state.encryptionAvailable;
+  const valid = !invalidContextModel && !!draft.baseUrl.trim() && (keyAvailable || !!profile && clearKey) && state.encryptionAvailable;
   useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
   useEffect(() => {
     if (!dirtyRef.current) {
@@ -366,15 +415,16 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
   const setBaseUrl = (baseUrl: string) => {
     setDraft((old) => {
       const sameAddress = old.baseUrl.trim().replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '');
-      return { ...old, baseUrl, imageInputOverrides: sameAddress ? old.imageInputOverrides : {} };
+      return { ...old, baseUrl, imageInputOverrides: sameAddress ? old.imageInputOverrides : {}, modelContextSettings: sameAddress ? old.modelContextSettings : {} };
     });
     setConnection(null);
   };
   const chooseTemplate = (preset: ProviderPreset) => {
     const template = PROVIDER_PRESETS.find((entry) => entry.preset === preset)!;
-    setDraft({ name: template.name, preset, baseUrl: template.baseUrl, protocol: template.protocol, modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {} });
+    setDraft({ name: template.name, preset, baseUrl: template.baseUrl, protocol: template.protocol, modelsText: '', defaultModel: '', reasoningEfforts: {}, imageInputOverrides: {}, modelContextSettings: {} });
     setReasoningModelChoice('');
     setImageModelChoice('');
+    setContextModel('');
     setConnection(null);
   };
   const setReasoningEffort = (effort: ReasoningEffort, enabled: boolean) => {
@@ -396,17 +446,33 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
     setConnection(result);
     if (result.ok && result.models?.length) {
       const found = result.models;
-      setDraft((old) => ({ ...old, modelsText: found.join('\n'), defaultModel: found.includes(old.defaultModel) ? old.defaultModel : found[0]! }));
+      setDraft((old) => ({ ...old, modelsText: found.join('\n'), defaultModel: found.includes(old.defaultModel) ? old.defaultModel : found[0]!, modelContextSettings: keepContextModels(old.modelContextSettings, found) }));
     }
     if (!result.ok) setAdvanced(true);
   });
+  const setContextField = (field: keyof ContextDraft, value: string) => setDraft((old) => {
+    const modelContextSettings = { ...old.modelContextSettings };
+    const values = { ...(ownContext(modelContextSettings, selectedContextModel) ?? { contextWindow: '', autoCompactTokenLimit: '' }), [field]: value };
+    if (values.contextWindow === '' && values.autoCompactTokenLimit === '') delete modelContextSettings[selectedContextModel];
+    else return { ...old, modelContextSettings: { ...modelContextSettings, [selectedContextModel]: values } };
+    return { ...old, modelContextSettings };
+  });
+  const resetContext = () => setDraft((old) => {
+    const modelContextSettings = { ...old.modelContextSettings }; delete modelContextSettings[selectedContextModel];
+    return { ...old, modelContextSettings };
+  });
   const save = async () => c.run('save-profile', async () => {
+    if (invalidContextModel) throw new Error('INVALID_CONTEXT_SETTINGS');
+    const modelContextSettings = Object.fromEntries(Object.entries(keepContextModels(draft.modelContextSettings, models)).map(([model, values]) => [model, {
+      ...(values.contextWindow !== '' ? { contextWindow: Number(values.contextWindow) } : {}),
+      ...(values.autoCompactTokenLimit !== '' ? { autoCompactTokenLimit: Number(values.autoCompactTokenLimit) } : {}),
+    }]));
     const name = draft.name.trim() || PROVIDER_PRESETS.find((item) => item.preset === draft.preset)?.name || host(draft.baseUrl);
     const input: SaveProfileInput = {
       id: profile?.id, name, preset: draft.preset, baseUrl: draft.baseUrl.trim(), protocol: draft.protocol,
       modelIds: models.length ? models : undefined, defaultModel: draft.defaultModel || undefined,
       imageInputOverrides: Object.fromEntries(Object.entries(draft.imageInputOverrides).filter(([model]) => models.includes(model))),
-      apiKey: key.trim() || undefined, clearApiKey: clearKey && !key.trim(),
+      apiKey: key.trim() || undefined, clearApiKey: clearKey && !key.trim(), modelContextSettings,
     };
     if (draft.preset !== 'deepseek') {
       input.reasoningEfforts = Object.fromEntries(Object.entries(draft.reasoningEfforts).filter(([model]) => models.includes(model)));
@@ -422,20 +488,20 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
   return <section className="editor-column">
     <div className="editor-scroll">
       <div className="editor-heading"><div><div className="eyebrow">{profile ? t('editProfile') : t('essentials')}</div><h1>{profile?.name ?? t('newProfile')}</h1><p>{t('essentialsHint')}</p></div>{state.encryptionAvailable && <span className="security-badge"><ShieldCheck size={12} />{t('encrypted')}</span>}</div>
-      {active && <div className="active-settings-note"><CircleAlert size={15} /><div><span>{t(allApiActive ? 'allApisLocked' : 'activeLocked')}</span><button className="text-button" disabled={c.disabled || !state.codexInstalled} onClick={() => c.confirm({ kind: 'switch', id: 'chatgpt', name: 'ChatGPT' })}>{t('switchChatgpt')}<ArrowRight size={12} /></button></div></div>}
+      {active && <div className="active-settings-note"><CircleAlert size={15} /><div><span>{t(allApiInSecondary ? 'secondaryAllApisLocked' : activeInSecondary ? 'secondaryLocked' : allApiActive ? 'allApisLocked' : 'activeLocked')}</span><button className="text-button" disabled={c.disabled || !state.codexInstalled} onClick={() => c.confirm(activeInSecondary ? { kind: 'stop-secondary' } : { kind: 'switch', id: 'chatgpt', name: 'ChatGPT' })}>{t(activeInSecondary ? 'secondaryStop' : 'switchChatgpt')}<ArrowRight size={12} /></button></div></div>}
       <div className="field preset-field"><label>{t('provider')}</label><div className="provider-templates">{PROVIDER_PRESETS.map((template) => <button key={template.preset} className={draft.preset === template.preset ? 'selected' : ''} disabled={!!c.busy || active} onClick={() => chooseTemplate(template.preset)}><ProviderIcon preset={template.preset} small /><span>{template.name || t('custom')}</span>{draft.preset === template.preset && <Check size={12} />}</button>)}</div><p className="field-hint">{t('templateHint')}</p></div>
       <section className="settings-section connection-section">
         <div className="field"><label htmlFor="profile-name">{t('name')}<span className="optional-label">{t('optional')}</span></label><input id="profile-name" value={draft.name} maxLength={80} placeholder={t('namePlaceholder')} onChange={(event) => setField('name', event.target.value)} disabled={!!c.busy || active} /></div>
         <div className="field"><label htmlFor="base-url">{t('baseUrl')}</label><input id="base-url" type="url" spellCheck={false} value={draft.baseUrl} placeholder={t('baseUrlPlaceholder')} onChange={(event) => setBaseUrl(event.target.value)} disabled={!!c.busy || active} /></div>
         <div className="field"><div className="field-label"><label htmlFor="api-key">{t('apiKey')}</label>{profile?.hasApiKey && !clearKey && <span className="saved-key-label"><Check size={11} />{t('keySaved')}</span>}</div><div className="input-wrap"><input id="api-key" type={showKey ? 'text' : 'password'} value={key} autoComplete="off" spellCheck={false} placeholder={profile?.hasApiKey && !clearKey ? t('keyStoredPlaceholder') : t('apiKeyPlaceholder')} onChange={(event) => { setKey(event.target.value); setConnection(null); if (event.target.value) setClearKey(false); }} disabled={!!c.busy || active} /><button type="button" className="input-action" aria-label={t(showKey ? 'hideKey' : 'showKey')} title={t(showKey ? 'hideKey' : 'showKey')} onClick={() => setShowKey(!showKey)} disabled={active}>{showKey ? <EyeOff size={15} /> : <Eye size={15} />}</button></div>{clearKey ? <p className="field-hint key-removal">{t('removePending')}<button onClick={() => setClearKey(false)}>{t('undo')}</button></p> : profile?.hasApiKey && <div className="key-hint-row"><span className="field-hint">{t('savedKeyHint')}</span><button className="text-button danger-text" disabled={!!c.busy || active} onClick={() => { setClearKey(true); setKey(''); setConnection(null); }}><Trash2 size={11} />{t('removeKey')}</button></div>}</div>
         {!state.encryptionAvailable && <p className="field-warning"><CircleAlert size={13} />{t('noEncryption')}</p>}
-        <div className="discovery-row"><button className="button secondary test-button" disabled={c.disabled || allApiActive || !draft.baseUrl.trim() || !keyAvailable} onClick={() => void discovered()}>{c.busy === 'test' ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{c.busy === 'test' ? t('testing') : t('test')}</button><span>{models.length ? t('modelsCount', { count: models.length }) : t('discoveryHint')}</span></div>
+        <div className="discovery-row"><button className="button secondary test-button" disabled={c.disabled || allApiActive || allApiInSecondary || !draft.baseUrl.trim() || !keyAvailable} onClick={() => void discovered()}>{c.busy === 'test' ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{c.busy === 'test' ? t('testing') : t('test')}</button><span>{models.length ? t('modelsCount', { count: models.length }) : t('discoveryHint')}</span></div>
         {connection && <div className={`connection-result ${connection.ok ? 'success' : 'error'}`} role={connection.ok ? 'status' : 'alert'}>{connection.ok ? <CircleCheck size={14} /> : <CircleAlert size={14} />}<span>{t(connection.ok ? 'testOk' : 'testFailed')}{connection.ok && connection.models?.length ? ` · ${t('discovered', { count: connection.models.length })}` : ''}<small>{connection.latencyMs} ms</small>{!connection.ok && <span className="connection-error">{friendlyError(connection.error, state.settings.language)}</span>}</span></div>}
         {models.length > 0 && <div className="discovered-models">{models.slice(0, 6).map((model) => <span key={model}><CircleDot size={9} />{model}</span>)}{models.length > 6 && <span>+{models.length - 6}</span>}</div>}
       </section>
       <section className={`advanced-section ${advanced ? 'open' : ''}`}><button className="advanced-toggle" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}><Settings2 size={14} /><span>{t('advanced')}</span><ChevronDown size={15} /></button>{advanced && <div className="advanced-body">
         <div className="field"><label htmlFor="protocol">{t('protocol')}</label><select id="protocol" value={draft.protocol} onChange={(event) => setField('protocol', event.target.value as ApiProtocol)} disabled={!!c.busy || active}><option value="auto">{t('protocolAuto')}</option><option value="responses">{t('protocolResponses')}</option><option value="chat_completions">{t('protocolChat')}</option></select><p className="field-hint">{t('protocolHint')}</p></div>
-        <div className="field"><label htmlFor="model-ids">{t('models')}</label><textarea id="model-ids" value={draft.modelsText} spellCheck={false} placeholder={t('modelsPlaceholder')} onChange={(event) => { const ids = modelIds(event.target.value); setDraft((old) => ({ ...old, modelsText: event.target.value, defaultModel: ids.includes(old.defaultModel) ? old.defaultModel : '' })); }} disabled={!!c.busy || active} rows={4} /><p className="field-hint">{t('modelsHint')}</p></div>
+        <div className="field"><label htmlFor="model-ids">{t('models')}</label><textarea id="model-ids" value={draft.modelsText} spellCheck={false} placeholder={t('modelsPlaceholder')} onChange={(event) => { const ids = modelIds(event.target.value); setDraft((old) => ({ ...old, modelsText: event.target.value, defaultModel: ids.includes(old.defaultModel) ? old.defaultModel : '', modelContextSettings: keepContextModels(old.modelContextSettings, ids) })); }} disabled={!!c.busy || active} rows={4} /><p className="field-hint">{t('modelsHint')}</p></div>
         <div className="field"><label htmlFor="default-model">{t('defaultModel')}</label><select id="default-model" value={draft.defaultModel} disabled={!!c.busy || active || !models.length} onChange={(event) => setField('defaultModel', event.target.value)}><option value="">{t('automaticDefault')}</option>{models.map((model) => <option key={model} value={model}>{model}</option>)}</select><p className="field-hint">{t('defaultHint')}</p></div>
         <fieldset className="model-settings" disabled={!!c.busy || active}>
           <legend>{t('imageInput')}</legend>
@@ -470,6 +536,21 @@ function ProfileEditor({ profile, controller: c, onDirty, onSaved, onDeleted }: 
           </> : <p className="field-hint">{t('reasoningModelsHint')}</p>}
         </fieldset>}
       </div>}</section>
+      <section className="settings-section context-section" aria-labelledby="context-heading">
+        <div className="section-heading"><h2 id="context-heading">{t('contextManagement')}</h2><span>{t('perModel')}</span></div>
+        <p className="field-hint context-intro">{t('contextHint')}</p>
+        {models.length ? <>
+          <div className="field"><label htmlFor="context-model">{t('contextModel')}</label><select id="context-model" value={selectedContextModel} disabled={!!c.busy || active} onChange={(event) => setContextModel(event.target.value)}>{models.map((model) => <option key={model} value={model}>{model}</option>)}</select></div>
+          <div className="context-fields">
+            <div className="field"><label htmlFor="context-window">{t('contextWindow')}</label><input id="context-window" type="number" min={MIN_CONTEXT_WINDOW} max={MAX_CONTEXT_WINDOW} step="1" inputMode="numeric" value={contextValues.contextWindow} placeholder={String(defaultWindow)} aria-invalid={invalidContext(draft, selectedContextModel)} aria-describedby="context-window-hint" disabled={!!c.busy || active} onChange={(event) => setContextField('contextWindow', event.target.value)} /><p className="field-hint" id="context-window-hint">{t('contextWindowHint', { count: defaultWindow.toLocaleString(state.settings.language) })}</p></div>
+            <div className="field"><label htmlFor="auto-compact-limit">{t('autoCompactLimit')}</label><input id="auto-compact-limit" type="number" min={MIN_AUTO_COMPACT_TOKEN_LIMIT} max={Number.isFinite(currentWindow) ? maxAutoCompactTokenLimit(currentWindow) : undefined} step="1" inputMode="numeric" value={contextValues.autoCompactTokenLimit} placeholder={t('clientDefault')} aria-invalid={invalidContext(draft, selectedContextModel)} aria-describedby="auto-compact-hint" disabled={!!c.busy || active} onChange={(event) => setContextField('autoCompactTokenLimit', event.target.value)} /><p className="field-hint" id="auto-compact-hint">{t('autoCompactHint')}</p></div>
+          </div>
+          <div className="context-budget"><span>{t('contextUsable', { count: Number.isFinite(currentWindow) && currentWindow >= MIN_CONTEXT_WINDOW ? maxAutoCompactTokenLimit(currentWindow).toLocaleString(state.settings.language) : '—' })}</span><button className="text-button" disabled={!!c.busy || active || !ownContext(draft.modelContextSettings, selectedContextModel)} onClick={resetContext}><RefreshCw size={12} />{t('resetContext')}</button></div>
+          {invalidContextModel && <p className="field-warning" role="alert">{t('contextInvalid', { model: invalidContextModel, min: MIN_CONTEXT_WINDOW, max: MAX_CONTEXT_WINDOW })}</p>}
+        </> : <p className="field-hint">{t('contextDiscoverFirst')}</p>}
+        <p className="field-hint context-caution">{t('contextCapacityHint')}</p>
+        <p className="field-hint">{t('contextApplyHint')}</p>
+      </section>
       <p className="security-note"><LockKeyhole size={13} />{t('securityNote')}</p>
     </div>
     <div className="editor-save-bar"><div>{profile ? <button className="text-button delete-profile" disabled={c.disabled || active} onClick={() => c.confirm({ kind: 'delete', profile, onDeleted })}><Trash2 size={13} />{t('deleteProfile')}</button> : <span className="save-status"><ShieldCheck size={12} />{t('localOnly')}</span>}</div><span className={`save-status ${dirty ? 'dirty' : ''}`}><span className="tiny-dot" />{t(dirty ? 'unsaved' : profile ? 'savedState' : 'readyToSave')}</span><button className="button primary" disabled={c.disabled || active || !valid || !!profile && !dirty} onClick={() => void save()}>{c.busy === 'save-profile' ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{t(c.busy === 'save-profile' ? 'saving' : 'saveProfile')}</button></div>
@@ -599,10 +680,10 @@ function ConfirmDialog({ value, t, onCancel, onConfirm }: { value: Confirmation;
     window.addEventListener('keydown', keyboard);
     return () => { window.removeEventListener('keydown', keyboard); previous?.focus(); };
   }, [onCancel]);
-  const title = value.kind === 'switch' ? t('switchTitle', { name: value.name }) : value.kind === 'delete' ? t('deleteTitle', { name: value.profile.name }) : t(value.kind === 'restart' ? 'restartTitle' : value.kind === 'quit' ? 'quitTitle' : 'discardTitle');
-  const description = t(value.kind === 'switch' ? 'switchWarning' : value.kind === 'delete' ? 'deleteWarning' : value.kind === 'restart' ? 'restartWarning' : value.kind === 'quit' ? 'quitWarning' : 'discardWarning');
+  const title = value.kind === 'switch' ? t('switchTitle', { name: value.name }) : value.kind === 'delete' ? t('deleteTitle', { name: value.profile.name }) : t(value.kind === 'restart' ? 'restartTitle' : value.kind === 'quit' ? 'quitTitle' : value.kind === 'stop-secondary' ? 'secondaryStopTitle' : 'discardTitle');
+  const description = t(value.kind === 'switch' ? 'switchWarning' : value.kind === 'delete' ? 'deleteWarning' : value.kind === 'restart' ? 'restartWarning' : value.kind === 'quit' ? 'quitWarning' : value.kind === 'stop-secondary' ? 'secondaryStopWarning' : 'discardWarning');
   const switchDetail = value.kind === 'switch' && t(value.id === ALL_API_PROFILE_ID ? 'switchAllApis' : value.id === 'chatgpt' ? 'switchNative' : 'switchApi', { name: value.name });
-  return <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}><div className="confirmation-modal" ref={dialog} role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-description"><div className="modal-icon">{value.kind === 'delete' ? <Trash2 size={22} /> : value.kind === 'quit' ? <Power size={22} /> : <RefreshCw size={22} />}</div><h2 id="confirmation-title">{title}</h2><p id="confirmation-description">{description}</p>{switchDetail && <p className="modal-detail">{switchDetail}</p>}<div className="modal-actions"><button ref={cancel} className="button secondary" onClick={onCancel}>{t('cancel')}</button><button className={`button ${value.kind === 'delete' ? 'danger' : 'primary'}`} onClick={onConfirm}>{t(value.kind === 'switch' ? 'confirmSwitch' : value.kind === 'delete' ? 'confirmDelete' : value.kind === 'restart' ? 'confirmRestart' : value.kind === 'discard' ? 'discard' : 'quit')}<ArrowRight size={14} /></button></div></div></div>;
+  return <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}><div className="confirmation-modal" ref={dialog} role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-description"><div className="modal-icon">{value.kind === 'delete' ? <Trash2 size={22} /> : value.kind === 'quit' || value.kind === 'stop-secondary' ? <Power size={22} /> : <RefreshCw size={22} />}</div><h2 id="confirmation-title">{title}</h2><p id="confirmation-description">{description}</p>{switchDetail && <p className="modal-detail">{switchDetail}</p>}<div className="modal-actions"><button ref={cancel} className="button secondary" onClick={onCancel}>{t('cancel')}</button><button className={`button ${value.kind === 'delete' || value.kind === 'stop-secondary' ? 'danger' : 'primary'}`} onClick={onConfirm}>{t(value.kind === 'switch' ? 'confirmSwitch' : value.kind === 'delete' ? 'confirmDelete' : value.kind === 'restart' ? 'confirmRestart' : value.kind === 'discard' ? 'discard' : value.kind === 'stop-secondary' ? 'secondaryStop' : 'quit')}<ArrowRight size={14} /></button></div></div></div>;
 }
 
 export default App;

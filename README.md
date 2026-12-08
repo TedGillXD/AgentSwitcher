@@ -21,6 +21,8 @@ macOS 安装包要求 macOS 13 或更新版本，同时提供 ZIP 包。安装�
 - 独立的配置管理窗口，支持新增、编辑、删除配置。内置 DeepSeek、GLM、Kimi 模板，也支持自定义名称、API 地址和 API Key。
 - 自动读取服务商模型列表，每套配置可选择多个模型和默认模型；高级选项可以手动填写模型、接口协议，并按模型设置图片输入。
 - 在「管理配置 → API 用量」查看第三方配置及模型的累计 token 数和缓存命中率。单独配置和聚合模式共用统计。
+- 实验性双开：在配置卡片点击“独立启动”，保留主窗口，同时打开使用另一套配置的 Codex 桌面实例。两个实例的配置、聊天数据和 API 代理分别管理。
+- 按模型管理上下文窗口和自动压缩阈值，显示 95% 可用预算，支持分别设置、恢复默认，并校验阈值不超过可用窗口。
 - 密钥由 Windows DPAPI / macOS Keychain 提供的 Electron `safeStorage` 加密，仅存本机；不会返回给界面，不写入 `localStorage` 或 Codex 配置。
 - 简体中文 / English，语言持久化；支持开机启动和托盘菜单切换。Windows 面板靠近托盘、macOS 面板位于菜单栏图标下方，支持多屏及不同缩放比例。
 - 在“通用设置 → 应用更新”手动检查 GitHub 最新正式版，跟随系统代理（含 PAC）下载对应系统与架构的安装包，校验 SHA-256 后安装更新并重启。0.2.4 / 0.2.5 如出现浏览器能下载、应用内下载失败，请先从发布页手动安装新版一次。
@@ -79,6 +81,28 @@ API 用量从 v0.3.1 开始按服务商返回的数据累计，仅在本地保�
 
 API 模式下需要保持 AgentSwitcher 驻留。主动退出会提示连接中断，重新打开后恢复原端口；如果端口被其他程序占用会报告错误。编辑或删除正在使用的配置前，请先切到 ChatGPT 或另一套配置。聚合模式下更改配置也需要先切走。测试连接和自动发现仅查询模型目录，不发送推理请求。关闭配置管理窗口会隐藏窗口并保留未保存草稿；有未保存改动时，切到其他配置会提示确认丢弃。
 
+### 上下文管理与反复压缩
+
+在“管理配置 → 选择 API 配置 → 上下文管理”中选择模型，可以分别填写上下文窗口和自动压缩阈值，单位均为 tokens。留空使用默认值，也可以恢复当前模型的默认值；其他模型的设置保持独立。保存后，下一次切换到该配置或「全部第三方 API」并重启 Codex 时生效，独立实例也使用相同的模型设置。正在使用的配置需要先切换主窗口，并停止使用该配置的独立实例，才能编辑。
+
+未设置时，内置 DeepSeek Flash / V4 Pro 使用 1,048,576 tokens，其他模型沿用保守的 131,072 tokens。Codex 按窗口的 95% 计算可用预算；自动压缩阈值留空时由客户端决定，手动填写时必须为正整数且不超过可用预算。设置写入各模型的目录元数据，避免切换模型后仍使用上一个模型的全局窗口覆盖。切回 ChatGPT 会恢复切换前的全局上下文设置。
+
+如果每次工具调用后都出现“上下文已自动压缩”，需要同时检查窗口大小和固定开销。系统指令、插件 / MCP 工具定义、历史和子智能体消息都会占用上下文；压缩历史后，固定指令和工具定义仍会随下一次请求发送。例如 128K 窗口的可用预算约 124,518 tokens，如果每次请求已占 118K，压缩历史也只能腾出很少空间。缓存 tokens 仍占上下文，不能从预算中扣除。
+
+请根据服务商、模型及当前 API 套餐实际支持的容量填写窗口；填写更大的数字不会扩大服务商的真实上限。若服务商支持更大窗口，可以修正保守的默认值；若实际窗口只有 128K，可减少当前聊天启用的插件 / MCP，缩短项目指令和工具输出，并减少并行子智能体。单纯把压缩阈值推到窗口边缘会减少输出余量，不能消除固定开销。
+
+Codex 的上下文窗口与自动压缩参数说明见[官方配置参考](https://developers.openai.com/codex/config-reference/)。本功能使用按模型的目录元数据，不要求手动修改全局 TOML 参数。
+
+### 同时运行两套桌面配置（实验性）
+
+在主面板的 ChatGPT 或已保存密钥的 API 配置卡片上点击“独立启动”。主窗口继续使用当前配置，额外窗口使用所选配置；也可以让两个窗口使用同一套 API 配置，再分别在 Codex 中选择该配置启用的不同模型。当前最多管理一个额外实例。需要更换额外窗口的配置时，先在独立实例状态区域点击停止，再启动目标配置。停止会中断该窗口的任务，请先保存工作。
+
+额外实例使用 AgentSwitcher 应用数据目录下独立的 `instances/<配置 ID>/codex` 和 `desktop` 目录，不复制主窗口的登录凭证、聊天、MCP 或其他配置。选择 ChatGPT 时可能需要在独立窗口重新登录。停止后保留聊天和目录，下次启动同一配置可以继续使用。主窗口的配置切换和重启只影响主实例；额外实例使用的配置需先停止才能编辑或删除，运行期间也不能修改桌面应用路径。
+
+额外 API 实例拥有独立的本机代理、端口和令牌，继续复用加密保存的服务商密钥。保持 AgentSwitcher 运行才能使用两个实例的 API 连接；退出或更新会断开所有本机代理，重新打开时恢复已保存的端口，不自动关闭或重新启动 Codex 窗口。
+
+支持 macOS 和 Windows 常规桌面安装；Microsoft Store 版不能可靠传递实例隔离参数，暂不支持双开。此功能依赖桌面客户端的独立数据目录支持，已只读核对本机 ChatGPT 26.1021.31345 的对应实现；其他版本和 Windows 常规安装仍需实际双窗口验收。自动化验证使用模拟进程和本地代理，不会为了测试退出现有 Codex 或发送付费推理请求。
+
 加载失败或操作仍在等待时，也可以点击关闭按钮收起窗口。保存或切换尚未完成时，退出会明确提示等待；完成后可再次退出。系统确认框会显示在所属窗口上方，避免被置顶面板遮挡。
 
 应用更新从本项目的 GitHub Releases 获取最新正式版。打开“管理配置 → 通用设置 → 应用更新”，依次点击“检查更新”“下载更新”和“安装并重启”；检查和下载期间仍可收起窗口。安装前请保存草稿，安装期间 API 连接会短暂中断，已保存的配置与密钥会保留。macOS 校验应用后在退出时替换当前 `.app`，新版本成功启动后清理旧版备份；Windows 启动原位升级安装程序。开发模式可以检查版本，安装更新需要已打包的应用。从磁盘映像或受限目录启动的应用，请先安装到可写的位置，也可以通过“查看发布页”手动安装。
@@ -135,3 +159,7 @@ Open Manage configurations → API usage to see cumulative third-party tokens by
 Starting with v0.3.2, open Manage configurations → the target API configuration → Advanced options → Image input to enable images separately for each model. Discover models first or enter their IDs manually, then set the relevant models; models without an override keep their default capabilities. Save and switch back to that configuration or All third-party APIs so Codex reads the updated capabilities. The provider and selected model must support image input. Model discovery only queries the model list and does not test vision capabilities.
 
 Version 0.2.8 fixes local validation rejecting explicitly entered `http://` intranet API URLs before a request was sent. HTTP and HTTPS now work consistently for validation, model discovery, saving and reloading profiles, and proxy forwarding. URLs with embedded credentials, query parameters or fragments remain rejected, and requests do not follow redirects. Prefer HTTPS; HTTP sends API keys and request content in plaintext and should only be used on trusted networks.
+
+Use **Context management** in the configuration editor to set each model's context window and automatic compaction threshold. Blank fields keep defaults; custom thresholds must fit within the 95% usable budget. Save and switch to the configuration to apply. Use the provider's actual supported capacity: changing metadata does not expand its limits. Instructions and tool definitions still occupy context after history compaction, so reduce enabled plugins or MCP tools when fixed overhead nearly fills the window.
+
+Experimental parallel desktop support: use **Launch separately** on a profile card to open one additional Codex instance with its own configuration, chat data and API proxy. Switching or restarting the primary instance leaves it running. Stop the additional instance before changing its profile or desktop app path. Its chat data is retained; ChatGPT may require a separate sign-in. Keep AgentSwitcher running for all API connections. macOS and regular Windows desktop installations are supported by the launcher; Microsoft Store installations are excluded. Client compatibility and actual parallel desktop operation still require acceptance testing.

@@ -1,4 +1,4 @@
-import type { ApiProfileConfig } from './types';
+import type { ApiProfileConfig, ProviderPreset } from './types';
 
 export const ALL_API_PROFILE_ID = 'all-api';
 export const BUILT_IN_DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-v4-pro'] as const;
@@ -6,6 +6,21 @@ export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'ultra', 'ma
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 const DEEPSEEK_REASONING_EFFORTS = ['low', 'high', 'max'] as const;
+
+export const MIN_CONTEXT_WINDOW = 4096;
+export const MAX_CONTEXT_WINDOW = 10000000;
+export const MIN_AUTO_COMPACT_TOKEN_LIMIT = 1024;
+export const EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
+
+/** Unknown models retain a conservative fallback until the user supplies their limits. */
+export function defaultContextWindow(preset: ProviderPreset, model: string): number {
+  return preset === 'deepseek' && BUILT_IN_DEEPSEEK_MODELS.some((id) => id === model) ? 1048576 : 131072;
+}
+
+/** Leave room for client overhead instead of allowing compaction beyond the usable window. */
+export function maxAutoCompactTokenLimit(contextWindow: number): number {
+  return Math.floor(contextWindow * EFFECTIVE_CONTEXT_WINDOW_PERCENT / 100);
+}
 
 /** The setting chooses the default; it does not restrict Codex to one model. */
 export function availableDeepseekModels(defaultModel: string): string[] {

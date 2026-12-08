@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalBridge } from './bridge';
 import { CodexProcess } from './platform/codex-process';
 import { ProfileService } from './service';
+import { SecondaryInstanceManager } from './secondary-instance';
 import { defaultSettings, LocalStore } from './store';
 import { UsageStore } from './usage';
 import { AppError, errorCode } from './errors';
@@ -30,6 +31,7 @@ let settingsReady: Promise<void> | null = null;
 const trustedWindows = new Map<number, string>();
 let tray: Tray | null = null;
 let service: ProfileService | null = null;
+let secondary: SecondaryInstanceManager | null = null;
 let store: LocalStore | null = null;
 let usageStore: UsageStore | null = null;
 let updater: AppUpdater | null = null;
@@ -180,7 +182,7 @@ function requestQuit(confirm = true): Promise<void> {
 }
 
 async function prepareQuit(confirm: boolean): Promise<void> {
-  if (confirm && bridge.isRunning()) {
+  if (confirm && (bridge.isRunning() || secondary?.isBridgeRunning())) {
     const result = await showMessage({
       type: 'question', title: 'AgentSwitcher',
       message: zh() ? '退出后，API 连接将中断' : 'Quitting disconnects the API connection',
@@ -203,7 +205,7 @@ function beginExit(): void {
     const deadline = setTimeout(() => app.exit(0), 3000);
     deadline.unref();
     app.once('will-quit', () => clearTimeout(deadline));
-    void bridge.stop().catch((error) => {
+    void Promise.all([bridge.stop(), secondary?.shutdown()]).catch((error) => {
       console.error(`AgentSwitcher shutdown: ${errorCode(error)}`);
     }).then(() => usageStore?.flush()).catch((error) => {
       console.error(`AgentSwitcher usage: ${errorCode(error)}`);
@@ -330,6 +332,8 @@ function registerIpc(): void {
   handle('switcher:close-settings', () => { settingsWindow?.hide(); });
   handle('switcher:switch', (profile) => ready().switchProfile(profile));
   handle('switcher:restart', () => ready().restartCodex());
+  handle('switcher:start-secondary', (profile) => ready().startSecondaryInstance(profile));
+  handle('switcher:stop-secondary', () => ready().stopSecondaryInstance());
   handle('switcher:test', (input) => ready().testConnection(input));
   handle('switcher:choose-app', async () => {
     if (updater?.isInstalling) throw new AppError('APP_UPDATING');
@@ -397,8 +401,11 @@ if (hasLock) app.whenReady().then(async () => {
   try { await store.load(); } catch (error) { initialError = errorCode(error); }
   usageStore = new UsageStore(join(app.getPath('userData'), 'usage.json'));
   await usageStore.load().catch((error) => console.error(`AgentSwitcher usage: ${errorCode(error)}`));
+  const processes = new CodexProcess();
+  secondary = new SecondaryInstanceManager({ store, processes, directory: join(app.getPath('userData'), 'instances'),
+    onUsage: (sample) => usageStore?.record(sample) });
   service = new ProfileService({
-    store, bridge, processes: new CodexProcess(), version: app.isPackaged ? app.getVersion() : packageVersion,
+    store, bridge, processes, secondary, version: app.isPackaged ? app.getVersion() : packageVersion,
     onChange: (state) => {
       broadcastState(state);
       updateTray(state);

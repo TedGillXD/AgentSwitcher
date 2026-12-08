@@ -12,11 +12,13 @@ import { atomicWrite, readOptional } from './files';
 import { LocalStore, profileApiKey, validateBaseUrl, validateProfile, validateSettings, type SecretData } from './store';
 import type { CodexInstallation, CodexProcess } from './platform/codex-process';
 import type { BridgeModelRoute, BridgeOptions, LocalBridge } from './bridge';
+import type { SecondaryInstanceManager } from './secondary-instance';
 
 export interface ServiceOptions {
   store: LocalStore;
   processes: Pick<CodexProcess, 'detect' | 'isRunning' | 'stop' | 'launch'>;
   bridge: Pick<LocalBridge, 'start' | 'stop' | 'isRunning'>;
+  secondary?: SecondaryInstanceManager;
   version: string;
   platform?: string;
   onChange?: (state: AppState) => void;
@@ -125,6 +127,7 @@ export class ProfileService {
         await store.update(store.settings, secrets);
       }
     } catch (error) { this.lastError = errorCode(error); }
+    await this.options.secondary?.initialize();
   }
   async getState(): Promise<AppState> {
     const { store, processes, bridge } = this.options;
@@ -140,11 +143,14 @@ export class ProfileService {
     let secrets: SecretData = {};
     try { secrets = store.getSecrets(); } catch { /* Keep inaccessible secrets untouched. */ }
     const profiles = store.profiles.map((profile) => ({ ...profile, hasApiKey: Boolean(profileApiKey(secrets, profile.id)) }));
+    const secondaryInstance = await this.options.secondary?.getState() ?? null;
     return {
       version: this.options.version, platform: this.platform, settings: store.settings, profiles,
       activeProfile: selected, hasApiKey: store.hasApiKey, encryptionAvailable: store.encryptionAvailable,
       codexInstalled: Boolean(installation), codexRunning: running, detectedAppPath: installation?.path ?? null,
-      bridgeRunning: bridge.isRunning(), lastSwitchedAt: store.lastSwitchedAt, lastError: this.lastError,
+      bridgeRunning: bridge.isRunning() || Boolean(secondaryInstance?.bridgeRunning),
+      primaryBridgeRunning: bridge.isRunning(), secondarySupported: Boolean(this.options.secondary && installation && installation.kind !== 'store'),
+      secondaryInstance, lastSwitchedAt: store.lastSwitchedAt, lastError: this.lastError,
     };
   }
   private async locked<T>(action: () => Promise<T>): Promise<T> {
@@ -164,6 +170,8 @@ export class ProfileService {
       const { store } = this.options;
       const settings = validateSettings(input);
       const previous = store.settings;
+      if (this.options.secondary?.isManagedHome(settings.codexHome)) throw new AppError('CONFIG_HOME_ACTIVE');
+      if (this.options.secondary?.hasInstance() && settings.codexAppPath !== previous.codexAppPath) throw new AppError('SECONDARY_INSTANCE_RUNNING');
       const secrets = store.getSecrets();
       const selected = this.selected(await readOptional(this.configPath));
       const apiActive = selected !== 'chatgpt' && selected !== 'external';
@@ -175,6 +183,7 @@ export class ProfileService {
         if (input.clearApiKey) throw new AppError('API_KEY_IN_USE');
         throw new AppError('RESTART_REQUIRED');
       }
+      if (legacyChange && this.options.secondary?.usesProfile('deepseek')) throw new AppError('PROFILE_IN_USE');
       let profiles = store.profiles;
       if (legacyChange) {
         if (settings.deepseekModel !== previous.deepseekModel && secrets.profileSelections) delete secrets.profileSelections.deepseek;
@@ -190,6 +199,9 @@ export class ProfileService {
           ...profile, baseUrl: settings.deepseekBaseUrl, defaultModel: settings.deepseekModel,
           modelIds, reasoningEfforts: retainReasoningEfforts(profile.reasoningEfforts, modelIds),
           imageInputOverrides: settings.deepseekBaseUrl === profile.baseUrl ? profile.imageInputOverrides : undefined,
+          modelContextSettings: settings.deepseekBaseUrl === profile.baseUrl && profile.modelContextSettings ? Object.fromEntries(
+            Object.entries(profile.modelContextSettings).filter(([model]) => modelIds.includes(model)),
+          ) : undefined,
         } : profile);
       }
       if (settings.launchAtLogin !== previous.launchAtLogin) this.options.onLoginPreference?.(settings.launchAtLogin);
@@ -211,7 +223,7 @@ export class ProfileService {
       const id = input.id ?? 'api-' + randomUUID();
       const existing = input.id ? this.profile(input.id) : undefined;
       const selected = this.selected(await readOptional(this.configPath));
-      if (selected === id || selected === ALL_API_PROFILE_ID) throw new AppError('PROFILE_IN_USE');
+      if (selected === id || selected === ALL_API_PROFILE_ID || this.options.secondary?.usesProfile(id)) throw new AppError('PROFILE_IN_USE');
       const secrets = store.getSecrets();
       const apiKey = input.clearApiKey ? undefined : input.apiKey?.trim() || profileApiKey(secrets, id);
       const baseUrl = this.normalizeBase(input.baseUrl);
@@ -232,7 +244,10 @@ export class ProfileService {
         retainReasoningEfforts(existing.reasoningEfforts, modelIds ?? []) : input.reasoningEfforts;
       const imageInputOverrides = input.imageInputOverrides === undefined && existing &&
         existing.preset === input.preset && existing.baseUrl === baseUrl ? existing.imageInputOverrides : input.imageInputOverrides;
-      const profile = validateProfile({ ...input, name, baseUrl, modelIds, defaultModel, reasoningEfforts, imageInputOverrides }, id);
+      const modelContextSettings = input.modelContextSettings === undefined && existing &&
+        existing.preset === input.preset && existing.baseUrl === baseUrl && existing.modelContextSettings ?
+        Object.fromEntries(Object.entries(existing.modelContextSettings).filter(([model]) => modelIds?.includes(model))) : input.modelContextSettings;
+      const profile = validateProfile({ ...input, name, baseUrl, modelIds, defaultModel, reasoningEfforts, imageInputOverrides, modelContextSettings }, id);
       const selection = secrets.profileSelections?.[id];
       if (existing && secrets.profileSelections && profile.defaultModel !== existing.defaultModel) {
         delete secrets.profileSelections[id];
@@ -261,7 +276,7 @@ export class ProfileService {
       const { store } = this.options;
       this.profile(id);
       const selected = this.selected(await readOptional(this.configPath));
-      if (selected === id || selected === ALL_API_PROFILE_ID) throw new AppError('PROFILE_IN_USE');
+      if (selected === id || selected === ALL_API_PROFILE_ID || this.options.secondary?.usesProfile(id)) throw new AppError('PROFILE_IN_USE');
       const secrets = store.getSecrets();
       if (secrets.apiKeys) delete secrets.apiKeys[id];
       if (id === 'deepseek') delete secrets.apiKey;
@@ -400,6 +415,20 @@ export class ProfileService {
       }
       await this.stopApp(installation, true);
       await this.launchApp(installation);
+      return this.getState();
+    });
+  }
+  async startSecondaryInstance(id: ProfileId): Promise<AppState> {
+    return this.locked(async () => {
+      if (!this.options.secondary) throw new AppError('SECONDARY_START_FAILED');
+      await this.options.secondary.start(id);
+      return this.getState();
+    });
+  }
+  async stopSecondaryInstance(): Promise<AppState> {
+    return this.locked(async () => {
+      if (!this.options.secondary) throw new AppError('SECONDARY_STOP_FAILED');
+      await this.options.secondary.stop();
       return this.getState();
     });
   }

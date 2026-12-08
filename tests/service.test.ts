@@ -4,6 +4,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse } from 'smol-toml';
 import { ProfileService } from '../electron/service';
+import { SecondaryInstanceManager } from '../electron/secondary-instance';
 import { LocalStore, defaultSettings, type SecretCodec, type SecretData } from '../electron/store';
 import { atomicWrite, readOptional } from '../electron/files';
 import { apiConfig, catalogFile, chatgptConfig, configHash, deepseekConfig, managedEndpoint, patchValues, PROVIDER, snapshotConfig } from '../electron/config';
@@ -109,6 +110,95 @@ afterEach(async () => {
 });
 
 describe('ProfileService transactions', () => {
+  it('preserves omitted context overrides on the same endpoint and resets them explicitly or when changing endpoints', async () => {
+    const f = await fixture();
+    const profile = await createProfile(f, {
+      modelContextSettings: { 'example-pro': { contextWindow: 262144 } },
+      imageInputOverrides: { 'example-pro': true }, reasoningEfforts: { 'example-pro': ['high'] },
+    });
+    const input = { id: profile.id, name: 'Renamed', preset: profile.preset, baseUrl: profile.baseUrl, protocol: profile.protocol, modelIds: profile.modelIds };
+    await f.service.saveProfile(input);
+    expect(f.store.profiles.find((entry) => entry.id === profile.id)).toMatchObject({
+      modelContextSettings: { 'example-pro': { contextWindow: 262144 } },
+      imageInputOverrides: { 'example-pro': true }, reasoningEfforts: { 'example-pro': ['high'] },
+    });
+    await f.service.saveProfile({ ...input, modelContextSettings: {} });
+    expect(f.store.profiles.find((entry) => entry.id === profile.id)).not.toHaveProperty('modelContextSettings');
+    await f.service.saveProfile({ ...input, modelContextSettings: { 'example-pro': { contextWindow: 200000 } } });
+    await f.service.saveProfile({ ...input, baseUrl: 'https://another.example/v1' });
+    expect(f.store.profiles.find((entry) => entry.id === profile.id)).not.toHaveProperty('modelContextSettings');
+  });
+
+  it('prunes removed legacy DeepSeek model overrides and keeps the retained models when changing the default', async () => {
+    const f = await fixture();
+    await f.service.saveProfile({ ...f.store.profiles[0]!, modelIds: ['custom-old', 'deepseek-flash', 'deepseek-v4-pro'], defaultModel: 'custom-old',
+      modelContextSettings: { 'custom-old': { contextWindow: 262144 }, 'deepseek-flash': { autoCompactTokenLimit: 800000 } },
+    });
+    await f.service.saveSettings({ ...f.store.settings, deepseekModel: 'deepseek-v4-pro' });
+    expect(f.store.profiles[0]?.modelIds).toEqual(['deepseek-v4-pro', 'deepseek-flash']);
+    expect(f.store.profiles[0]?.modelContextSettings).toEqual({ 'deepseek-flash': { autoCompactTokenLimit: 800000 } });
+  });
+
+  it('saves and applies model context limits through the profile service without changing ChatGPT limits', async () => {
+    const original = 'model_provider = "openai"\nmodel_context_window = 400000\nmodel_auto_compact_token_limit = 300000\n';
+    const f = await fixture(original);
+    const profile = await createProfile(f, { modelContextSettings: { 'example-pro': { contextWindow: 262144, autoCompactTokenLimit: 220000 } } });
+    expect(profile.modelContextSettings).toEqual({ 'example-pro': { contextWindow: 262144, autoCompactTokenLimit: 220000 } });
+    await f.service.switchProfile(profile.id);
+    const models = JSON.parse(await readFile(catalogFile(f.settings.codexHome, profile.id), 'utf8')).models;
+    expect(models[0]).toMatchObject({ slug: 'example-pro', context_window: 262144, auto_compact_token_limit: 220000 });
+    expect(parse(await readConfig(f.configPath)).model_context_window).toBeUndefined();
+    await f.service.switchProfile('chatgpt');
+    expect(parse(await readConfig(f.configPath))).toMatchObject({ model_context_window: 400000, model_auto_compact_token_limit: 300000 });
+  });
+
+  it('keeps a secondary API instance alive while switching and restarting the primary instance', async () => {
+    const f = await fixture();
+    let secondaryRunning = false;
+    let secondaryBridgeRunning = false;
+    const secondaryProcesses = {
+      detect: vi.fn(async () => f.installation),
+      isRunning: vi.fn(async () => secondaryRunning),
+      stop: vi.fn(async () => { secondaryRunning = false; }),
+      launch: vi.fn(async () => { secondaryRunning = true; }),
+    };
+    const secondaryBridge = {
+      isRunning: () => secondaryBridgeRunning,
+      start: vi.fn(async () => { secondaryBridgeRunning = true; return { port: 41988 }; }),
+      stop: vi.fn(async () => { secondaryBridgeRunning = false; }),
+    };
+    const secondary = new SecondaryInstanceManager({ store: f.store, processes: secondaryProcesses,
+      directory: join(f.directory, 'instances'), createBridge: () => secondaryBridge });
+    const service = new ProfileService({ store: f.store, processes: f.processes, bridge: f.bridge, secondary, version: 'test' });
+
+    const started = await service.startSecondaryInstance('deepseek');
+    expect(started.activeProfile).toBe('chatgpt');
+    expect(started.codexRunning).toBe(true);
+    expect(started.primaryBridgeRunning).toBe(false);
+    expect(started.bridgeRunning).toBe(true);
+    expect(started.secondaryInstance).toMatchObject({ profileId: 'deepseek', running: true, bridgeRunning: true });
+    expect(await readConfig(f.configPath)).toBe(ORIGINAL);
+    expect(f.processes.stop).not.toHaveBeenCalled();
+
+    await expect(service.saveProfile({ ...f.store.profiles[0]! })).rejects.toThrow('PROFILE_IN_USE');
+    await expect(service.deleteProfile('deepseek')).rejects.toThrow('PROFILE_IN_USE');
+    await expect(service.saveSettings({ ...f.settings, codexAppPath: join(f.directory, 'Other.exe') })).rejects.toThrow('SECONDARY_INSTANCE_RUNNING');
+    await expect(service.saveSettings({ ...f.settings, codexHome: join(f.directory, 'instances', 'deepseek', 'codex') })).rejects.toThrow('CONFIG_HOME_ACTIVE');
+
+    await service.switchProfile('deepseek');
+    await service.switchProfile('chatgpt');
+    const restarted = await service.restartCodex();
+    expect(restarted.secondaryInstance?.running).toBe(true);
+    expect(restarted.bridgeRunning).toBe(true);
+    expect(secondaryProcesses.stop).not.toHaveBeenCalled();
+    expect(secondaryBridge.stop).not.toHaveBeenCalled();
+    const stopped = await service.stopSecondaryInstance();
+    expect(stopped.secondaryInstance).toBeNull();
+    expect(stopped.bridgeRunning).toBe(false);
+    expect(f.processes.stop).toHaveBeenCalledTimes(3);
+    expect(secondaryProcesses.stop).toHaveBeenCalledTimes(1);
+  });
+
   it('opens a fresh macOS chat on provider changes in both directions', async () => {
     const f = await fixture(ORIGINAL, { apiKey: API_KEY }, 'darwin');
     const other = await createProfile(f);

@@ -6,6 +6,13 @@ export type View = 'profiles' | 'settings';
 export type ApiProtocol = 'auto' | 'responses' | 'chat_completions';
 export type ProviderPreset = 'deepseek' | 'glm' | 'kimi' | 'custom';
 
+export interface ModelContextSettings {
+  /** Provider-supported context window, in tokens. Omit to use the catalog default. */
+  contextWindow?: number;
+  /** Omit to let Codex choose its automatic compaction threshold. */
+  autoCompactTokenLimit?: number;
+}
+
 export interface ApiProfileConfig {
   id: string;
   name: string;
@@ -18,6 +25,8 @@ export interface ApiProfileConfig {
   reasoningEfforts?: Partial<Record<string, ReasoningEffort[]>>;
   /** Explicit image input support keyed by the upstream model ID. */
   imageInputOverrides?: Record<string, boolean>;
+  /** Overrides are scoped to a model ID within this connection. */
+  modelContextSettings?: Record<string, ModelContextSettings>;
 }
 
 export interface ApiProfile extends ApiProfileConfig { hasApiKey: boolean }
@@ -35,6 +44,7 @@ export interface SaveProfileInput {
   reasoningEfforts?: ApiProfileConfig['reasoningEfforts'];
   /** Omit to keep existing support on the same endpoint, or pass {} to reset it. */
   imageInputOverrides?: ApiProfileConfig['imageInputOverrides'];
+  modelContextSettings?: Record<string, ModelContextSettings>;
   apiKey?: string;
   clearApiKey?: boolean;
 }
@@ -59,6 +69,13 @@ export interface Settings {
   hideOnBlur: boolean;
 }
 
+export interface SecondaryInstanceState {
+  profileId: ProfileId;
+  running: boolean;
+  bridgeRunning: boolean;
+  lastError: string | null;
+}
+
 export interface AppState {
   version: string;
   platform: string;
@@ -71,6 +88,9 @@ export interface AppState {
   codexRunning: boolean;
   detectedAppPath: string | null;
   bridgeRunning: boolean;
+  primaryBridgeRunning?: boolean;
+  secondarySupported?: boolean;
+  secondaryInstance?: SecondaryInstanceState | null;
   lastSwitchedAt: string | null;
   lastError: string | null;
 }
@@ -146,6 +166,8 @@ export interface AgentSwitcherApi {
   closeSettings(): Promise<void>;
   switchProfile(profile: ProfileId): Promise<SwitchResult>;
   restartCodex(): Promise<AppState>;
+  startSecondaryInstance(profile: ProfileId): Promise<AppState>;
+  stopSecondaryInstance(): Promise<AppState>;
   testConnection(input?: ConnectionInput): Promise<ConnectionResult>;
   chooseCodexApp(): Promise<string | null>;
   chooseCodexHome(): Promise<string | null>;

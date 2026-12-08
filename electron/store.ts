@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { ApiProfileConfig, Settings, SaveProfileInput, SaveSettingsInput } from '../shared/types';
-import { ALL_API_PROFILE_ID, availableDeepseekModels, REASONING_EFFORTS, type ReasoningEffort } from '../shared/models';
+import type { ApiProfileConfig, ModelContextSettings, Settings, SaveProfileInput, SaveSettingsInput } from '../shared/types';
+import { ALL_API_PROFILE_ID, availableDeepseekModels, defaultContextWindow, maxAutoCompactTokenLimit, MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW, MIN_AUTO_COMPACT_TOKEN_LIMIT, REASONING_EFFORTS, type ReasoningEffort } from '../shared/models';
 import { normalizeProviderBaseUrl } from '../shared/provider-url';
 import { AppError } from './errors';
 import { atomicWrite, readOptional } from './files';
@@ -34,6 +34,8 @@ export interface SecretData {
   bridgeToken?: string;
   bridgePort?: number;
   aggregateContinuationKey?: string;
+  secondaryAggregateContinuationKey?: string;
+  secondaryInstance?: { profileId: string; bridgePort?: number; bridgeToken?: string };
   pending?: { home: string; original: string | null; writtenHash: string; previousSecrets?: SecretData };
 }
 
@@ -97,13 +99,38 @@ export function validateProfile(input: SaveProfileInput, id: string): ApiProfile
   const modelIds = [...new Set(supplied)];
   const defaultModel = input.defaultModel ?? modelIds[0]!;
   if (typeof defaultModel !== 'string' || !modelId.test(defaultModel) || !modelIds.includes(defaultModel)) throw new AppError('INVALID_PROFILE');
+  const modelContextSettings = validateModelContextSettings(input.modelContextSettings, input.preset, modelIds);
   const reasoningEfforts = validateReasoningEfforts(input.reasoningEfforts, modelIds);
   const imageInputOverrides = validateImageInputOverrides(input.imageInputOverrides, modelIds);
   return {
     id, name: input.name.trim(), preset: input.preset, baseUrl: validateBaseUrl(input.baseUrl), protocol: input.protocol,
     modelIds, defaultModel, ...(reasoningEfforts && input.preset !== 'deepseek' ? { reasoningEfforts } : {}),
     ...(imageInputOverrides ? { imageInputOverrides } : {}),
+    ...(modelContextSettings ? { modelContextSettings } : {}),
   };
+}
+
+function validateModelContextSettings(input: SaveProfileInput['modelContextSettings'], preset: ApiProfileConfig['preset'], modelIds: string[]): Record<string, ModelContextSettings> | undefined {
+  if (input === undefined) return undefined;
+  const plainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+  if (!plainObject(input)) throw new AppError('INVALID_CONTEXT_SETTINGS');
+  const entries = Object.entries(input).map(([model, value]): [string, ModelContextSettings] => {
+    if (!modelIds.includes(model) || !plainObject(value) ||
+      Object.keys(value).some((key) => !['contextWindow', 'autoCompactTokenLimit'].includes(key))) throw new AppError('INVALID_CONTEXT_SETTINGS');
+    const { contextWindow, autoCompactTokenLimit } = value;
+    if (contextWindow !== undefined && (!Number.isSafeInteger(contextWindow) ||
+        (contextWindow as number) < MIN_CONTEXT_WINDOW || (contextWindow as number) > MAX_CONTEXT_WINDOW)) throw new AppError('INVALID_CONTEXT_SETTINGS');
+    const window = (contextWindow as number | undefined) ?? defaultContextWindow(preset, model);
+    if (autoCompactTokenLimit !== undefined && (!Number.isSafeInteger(autoCompactTokenLimit) ||
+        (autoCompactTokenLimit as number) < MIN_AUTO_COMPACT_TOKEN_LIMIT ||
+        (autoCompactTokenLimit as number) > maxAutoCompactTokenLimit(window))) throw new AppError('INVALID_CONTEXT_SETTINGS');
+    return [model, {
+      ...(contextWindow === undefined ? {} : { contextWindow: contextWindow as number }),
+      ...(autoCompactTokenLimit === undefined ? {} : { autoCompactTokenLimit: autoCompactTokenLimit as number }),
+    }];
+  }).filter(([, value]) => Object.keys(value).length > 0);
+  return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
 function validateProfiles(profiles: ApiProfileConfig[]): ApiProfileConfig[] {
