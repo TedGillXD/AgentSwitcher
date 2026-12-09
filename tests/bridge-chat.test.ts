@@ -136,6 +136,87 @@ describe('generic provider Chat Completions bridge', () => {
     expect(round).toBe(2);
   });
 
+  it.each([false, true])('routes plaintext subagent instructions and results through Chat Completions (streaming: %s)', async (stream) => {
+    const instructions = 'Return PONG from the child.';
+    const tools = [{ type: 'namespace', name: 'collaboration', tools: [{
+      type: 'function', name: 'spawn_agent', parameters: { type: 'object', properties: { message: { type: 'string', encrypted: true } } },
+    }] }];
+    const call = { id: 'call-worker', type: 'function', function: {
+      name: 'collaboration__spawn_agent', arguments: JSON.stringify({ message: instructions }),
+    } };
+    const received: Record<string, unknown>[] = [];
+    const baseUrl = await upstream(async (request, response) => {
+      received.push(await read(request));
+      if (!stream) {
+        if (received.length === 1) reply(response, { content: null, tool_calls: [call] }, 'tool_calls');
+        else reply(response, { content: 'PONG' });
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (received.length === 1) response.write(sse({ tool_calls: [{ index: 0, ...call }] }, 'tool_calls'));
+      else response.write(sse({ content: 'PONG' }, 'stop'));
+      response.end('data: [DONE]\n\n');
+    });
+    const url = await proxy(baseUrl);
+    const initial = await post(url, { input: 'Start a worker', tools, stream });
+    expect(initial.status).toBe(200);
+    let output: Record<string, unknown>[];
+    if (stream) {
+      const frames = events(await initial.text());
+      for (const type of ['response.output_item.added', 'response.output_item.done']) {
+        expect(frames.find((event) => event.type === type)?.item).toMatchObject({ encrypted_function_args: [] });
+      }
+      output = (frames.at(-1)?.response as { output: Record<string, unknown>[] }).output;
+    } else output = (await initial.json()).output;
+    expect(output[0]).toMatchObject({ type: 'function_call', namespace: 'collaboration', name: 'spawn_agent', encrypted_function_args: [] });
+    expect(received[0]?.tools).toMatchObject([{ function: { name: 'collaboration__spawn_agent', parameters: { properties: { message: { type: 'string' } } } } }]);
+    expect(JSON.stringify(received[0]?.tools)).not.toContain('encrypted');
+
+    const child = await post(url, { input: [
+      { role: 'user', content: 'Start a worker' }, ...output,
+      { type: 'function_call_output', call_id: 'call-worker', output: 'Worker started' },
+      { type: 'agent_message', author: 'parent', recipient: 'child', content: [{ type: 'input_text', text: instructions }] },
+    ], stream });
+    expect(child.status).toBe(200);
+    await child.text();
+    expect(received[1]?.tools).toBeUndefined();
+    expect(received[1]?.messages).toEqual([
+      { role: 'user', content: 'Start a worker' },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: 'call-worker', content: 'Worker started' },
+      { role: 'user', content: [{ type: 'text', text: instructions }] },
+    ]);
+
+    const resumed = await post(url, { input: [
+      { role: 'user', content: 'Start a worker' }, ...output,
+      { type: 'function_call_output', call_id: 'call-worker', output: 'Worker started' },
+      { type: 'agent_message', author: 'child', recipient: 'parent', content: [{ type: 'input_text', text: 'Worker returned PONG.' }] },
+    ], tools, stream });
+    expect(resumed.status).toBe(200);
+    await resumed.text();
+    expect(received[2]?.messages).toEqual([
+      { role: 'user', content: 'Start a worker' },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: 'call-worker', content: 'Worker started' },
+      { role: 'user', content: [{ type: 'text', text: 'Worker returned PONG.' }] },
+    ]);
+  });
+
+  it('keeps opaque subagent content out of Chat Completions requests and errors', async () => {
+    const opaque = 'opaque-agent-content-fixture';
+    let providerCalls = 0;
+    const baseUrl = await upstream((_request, response) => { providerCalls++; reply(response); });
+    const result = await post(await proxy(baseUrl), { input: [
+      { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ message: opaque }), encrypted_function_args: ['opaque-marker'] },
+      { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: opaque }] },
+    ] });
+    expect(result.status).toBe(400);
+    const error = await result.text();
+    expect(error).toContain('Start a new chat to use subagents');
+    expect(error).not.toContain(opaque);
+    expect(providerCalls).toBe(0);
+  });
+
   it('converts split UTF-8 SSE into sequential Responses text and reasoning events', async () => {
     const recordUsage = vi.fn();
     const baseUrl = await upstream(async (request, response) => {

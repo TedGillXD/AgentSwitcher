@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { ServerResponse } from 'node:http';
+import { isCollaborationMessageTool, markPlaintextCollaborationCall } from './collaboration';
 import { BridgeRequestError } from './errors';
 import { chatUsage, type UsageObserver } from './usage';
 
@@ -94,8 +95,13 @@ export function toChatRequest(input: ObjectValue, upstreamModel: string, respons
     };
     for (const value of input.tools) add(value);
   }
-  const wireName = (name: string, namespace?: unknown): string => {
+  const wireName = (name: string, namespace?: unknown, historyCall = false): string => {
     for (const [wire, definition] of tools) if (definition.name === name && definition.namespace === (namespace ?? undefined)) return wire;
+    // A fork can inherit a parent collaboration call without being allowed to invoke it itself.
+    if (historyCall && isCollaborationMessageTool(namespace, name)) {
+      const historicalName = `collaboration__${name}`;
+      if (!tools.has(historicalName)) return historicalName;
+    }
     if (namespace) invalid('A namespaced history tool is missing from the supplied tool definitions.');
     return name;
   };
@@ -123,7 +129,7 @@ export function toChatRequest(input: ObjectValue, upstreamModel: string, respons
     }
     if (type === 'function_call' || type === 'custom_tool_call') {
       const callId = string(value.call_id, 'Tool call ID');
-      const name = wireName(string(value.name, 'Tool name'), value.namespace);
+      const name = wireName(string(value.name, 'Tool name'), value.namespace, type === 'function_call');
       const args = type === 'custom_tool_call' ? JSON.stringify({ input: string(value.input, 'Custom tool input') }) : string(value.arguments, 'Function arguments');
       const call = { id: callId, type: 'function', function: { name, arguments: args } };
       const previous = messages.at(-1);
@@ -196,7 +202,9 @@ function toolItem(name: string, args: string, callId: string, request: ChatReque
     if (!object(parsed) || typeof parsed.input !== 'string') malformed();
     return { id: id ?? `ctc_${randomUUID().replaceAll('-', '')}`, type: 'custom_tool_call', call_id: callId, name: definition.name, ...(definition.namespace ? { namespace: definition.namespace } : {}), input: parsed.input, status: 'completed' };
   }
-  return { id: id ?? `fc_${randomUUID().replaceAll('-', '')}`, type: 'function_call', call_id: callId, name: definition.name, ...(definition.namespace ? { namespace: definition.namespace } : {}), arguments: args, status: 'completed' };
+  const item = { id: id ?? `fc_${randomUUID().replaceAll('-', '')}`, type: 'function_call', call_id: callId, name: definition.name, ...(definition.namespace ? { namespace: definition.namespace } : {}), arguments: args, status: 'completed' };
+  markPlaintextCollaborationCall(item);
+  return item;
 }
 
 export function fromChatResponse(value: unknown, request: ChatRequest): ObjectValue {
@@ -325,6 +333,7 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
           const custom = request.tools.get(raw.function.name)?.custom ?? false;
           const definition = request.tools.get(raw.function.name);
           const item: ObjectValue = { id: `${custom ? 'ctc' : 'fc'}_${randomUUID().replaceAll('-', '')}`, type: custom ? 'custom_tool_call' : 'function_call', call_id: raw.id, name: definition?.name, ...(definition?.namespace ? { namespace: definition.namespace } : {}), status: 'in_progress', ...(custom ? { input: '' } : { arguments: '' }) };
+          markPlaintextCollaborationCall(item);
           call = { item, outputIndex: output.length, name: raw.function.name, callId: raw.id, arguments: '', custom };
           calls.set(index, call);
           output.push(item);

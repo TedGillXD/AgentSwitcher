@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { markPlaintextCollaborationCall } from './collaboration';
 import { BridgeRequestError } from './errors';
 import { MAX_SSE_FRAME_LENGTH, parseSseFrame, SSE_FRAME_BREAK, SSE_LINE_BREAK } from './sse';
 import { responsesEventUsage, responsesUsage, type UsageObserver } from './usage';
@@ -66,9 +67,11 @@ export function prepareRoutedInput(input: Record<string, unknown>, key?: Buffer)
   return { ...input, input: history };
 }
 
-function wrapItem(item: unknown, key: Buffer): boolean {
+function adaptItem(item: unknown, key?: Buffer): boolean {
   if (!object(item)) return false;
-  let changed = false;
+  // Codex treats the empty list on collaboration calls as an explicit plaintext delivery marker.
+  let changed = markPlaintextCollaborationCall(item);
+  if (!key) return changed;
   if (typeof item.encrypted_content === 'string' && item.encrypted_content) {
     item.encrypted_content = wrap(item.encrypted_content, key);
     changed = true;
@@ -80,17 +83,17 @@ function wrapItem(item: unknown, key: Buffer): boolean {
   return changed;
 }
 
-function wrapEnvelope(value: unknown, key: Buffer): boolean {
+function adaptEnvelope(value: unknown, key?: Buffer): boolean {
   if (!object(value)) return false;
   const envelope = object(value.response) ? value.response : value;
-  let changed = wrapItem(value.item, key);
+  let changed = adaptItem(value.item, key);
   if (Array.isArray(envelope.output)) {
-    for (const item of envelope.output as unknown[]) if (wrapItem(item, key)) changed = true;
+    for (const item of envelope.output as unknown[]) if (adaptItem(item, key)) changed = true;
   }
   return changed;
 }
 
-export async function wrapRoutedJson(body: ReadableStream<Uint8Array>, key: Buffer, observeUsage?: UsageObserver): Promise<Buffer | string> {
+export async function adaptResponsesJson(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver): Promise<Buffer | string> {
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -107,26 +110,26 @@ export async function wrapRoutedJson(body: ReadableStream<Uint8Array>, key: Buff
     try { parsed = JSON.parse(raw.toString('utf8')); }
     catch { throw new BridgeRequestError(502, 'The provider returned invalid Responses JSON.'); }
     observeUsage?.(responsesUsage(parsed));
-    return wrapEnvelope(parsed, key) ? JSON.stringify(parsed) : raw;
+    return adaptEnvelope(parsed, key) ? JSON.stringify(parsed) : raw;
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
 
-function wrapFrame(frame: string, key: Buffer, observeUsage?: UsageObserver): string {
+function adaptFrame(frame: string, key?: Buffer, observeUsage?: UsageObserver): string {
   const parsed = parseSseFrame(frame);
   if (!parsed) return frame;
   const { value, other, dataStart, event } = parsed;
   observeUsage?.(responsesEventUsage(value, event));
-  if (!wrapEnvelope(value, key)) return frame;
+  if (!adaptEnvelope(value, key)) return frame;
   other.splice(dataStart, 0, `data: ${JSON.stringify(value)}`);
   return other.join(SSE_LINE_BREAK.exec(frame)?.[0] ?? '\n');
 }
 
-export async function* wrapRoutedStream(body: ReadableStream<Uint8Array>, key: Buffer, observeUsage?: UsageObserver): AsyncGenerator<string> {
+export async function* adaptResponsesStream(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver): AsyncGenerator<string> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
   let pending = '';
   try {
     for (;;) {
@@ -135,13 +138,13 @@ export async function* wrapRoutedStream(body: ReadableStream<Uint8Array>, key: B
       let separator: RegExpExecArray | null;
       while ((separator = SSE_FRAME_BREAK.exec(pending))) {
         if (separator.index > MAX_SSE_FRAME_LENGTH) throw new BridgeRequestError(502, 'The provider response event is too large.');
-        yield wrapFrame(pending.slice(0, separator.index), key, observeUsage) + separator[0];
+        yield adaptFrame(pending.slice(0, separator.index), key, observeUsage) + separator[0];
         pending = pending.slice(separator.index + separator[0].length);
       }
       if (pending.length > MAX_SSE_FRAME_LENGTH) throw new BridgeRequestError(502, 'The provider response event is too large.');
       if (done) break;
     }
-    if (pending) yield wrapFrame(pending, key, observeUsage);
+    if (pending) yield adaptFrame(pending, key, observeUsage);
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();

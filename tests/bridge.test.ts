@@ -394,6 +394,85 @@ describe('LocalBridge credential proxy', () => {
   });
 });
 
+describe('native Responses collaboration', () => {
+  it.each([
+    { mode: 'single', stream: false }, { mode: 'single', stream: true },
+    { mode: 'combined', stream: false }, { mode: 'combined', stream: true },
+  ])('delivers spawn instructions and child reports through $mode routes (stream=$stream)', async ({ mode, stream }) => {
+    const tools = [{ type: 'namespace', name: 'collaboration', tools: [{
+      type: 'function', name: 'spawn_agent', parameters: { type: 'object', properties: { message: { type: 'string', encrypted: true } } },
+    }] }];
+    const collaborationCall = {
+      type: 'function_call', namespace: 'collaboration', name: 'spawn_agent', id: 'fc_spawn', call_id: 'call_spawn',
+      arguments: JSON.stringify({ task_name: 'fixture', message: 'Read the fixture.' }), status: 'completed',
+    };
+    const otherCall = { ...collaborationCall, namespace: 'fixture_tools', id: 'fc_other', call_id: 'call_other' };
+    const encryptedCall = { ...collaborationCall, name: 'followup_task', id: 'fc_opaque', call_id: 'call_opaque', encrypted_function_args: ['provider-opaque'] };
+    const output = [collaborationCall, otherCall, encryptedCall];
+    const requests: Record<string, unknown>[] = [];
+    const baseUrl = await upstream(async (request, response) => {
+      const body = await readBody(request) as Record<string, unknown>;
+      requests.push(body);
+      if (Array.isArray(body.input) && body.input.some(item => item.type === 'agent_message')) {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end('{"error":{"code":"unsupported_input_item"}}');
+      } else if (requests.length === 1 && stream) {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        for (const type of ['response.output_item.added', 'response.output_item.done']) {
+          response.write(`event: ${type}\ndata: ${JSON.stringify({ type, item: collaborationCall })}\n\n`);
+        }
+        response.end(`data: ${JSON.stringify({ type: 'response.completed', response: { output } })}\n\n`);
+      } else {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ output: requests.length === 1 ? output : [] }));
+      }
+    });
+    let url: string;
+    const model = mode === 'combined' ? 'profile/deepseek-flash' : 'deepseek-flash';
+    if (mode === 'single') {
+      ({ url } = await proxy(baseUrl, { protocol: 'responses' }));
+    } else {
+      const bridge = new LocalBridge();
+      bridges.push(bridge);
+      const { port } = await bridge.start({ model, token: proxyToken, routes: [
+        { slug: model, upstreamModel: 'deepseek-flash', baseUrl, apiKey: providerKey, protocol: 'auto' },
+      ] });
+      url = `http://127.0.0.1:${port}`;
+    }
+
+    const first = await post(url, { model, input: 'Start a subagent.', tools, stream });
+    expect(first.status).toBe(200);
+    let result;
+    if (stream) {
+      const frames = (await first.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+      expect(frames[0].item).toMatchObject({ encrypted_function_args: [] });
+      expect(frames[1].item).toMatchObject({ encrypted_function_args: [] });
+      result = frames.at(-1).response;
+    } else {
+      result = await first.json();
+    }
+    expect(result.output[0]).toEqual({ ...collaborationCall, encrypted_function_args: [] });
+    expect(result.output[1]).toEqual(otherCall);
+    expect(result.output[2].encrypted_function_args).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ tools: [{
+      name: 'collaboration', tools: [{ name: 'spawn_agent', parameters: { properties: { message: { type: 'string' } } } }],
+    }] });
+    expect(JSON.stringify(requests[0]?.tools)).not.toContain('encrypted');
+
+    for (const text of ['Read the fixture.', 'Finished reading the fixture.']) {
+      const toolResult = { type: 'function_call_output', call_id: 'call_spawn', output: 'fixture worker started' };
+      const agentMessage = { type: 'agent_message', author: 'worker', recipient: 'parent', content: [{ type: 'input_text', text }] };
+      const next = await post(url, { model, input: [result.output[0], toolResult, agentMessage] });
+      expect(next.status).toBe(200);
+      await next.json();
+      expect(requests.at(-1)).toMatchObject({ input: [
+        collaborationCall, toolResult, { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+      ] });
+      expect((requests.at(-1)?.input as Record<string, unknown>[])[0]).not.toHaveProperty('encrypted_function_args');
+    }
+  });
+});
+
 describe('combined API model routes', () => {
   it('advertises local aliases and keeps duplicate upstream IDs on their own credentials and protocols', async () => {
     const recordUsage = vi.fn();

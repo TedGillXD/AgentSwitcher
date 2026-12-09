@@ -204,15 +204,13 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Windows 和 macOS 安装包 / Windows and macOS installers.
 
-          v0.3.3 新增按模型的上下文管理。打开「管理配置 → 目标 API 配置 → 上下文管理」，分别设置上下文窗口和自动压缩阈值，查看 95% 可用预算，或恢复当前模型的默认设置。单独配置和「全部第三方 API」共用各模型的设置。
+          v0.3.4 修复第三方 API 在使用 Codex V2 子代理时拒绝任务消息和回报、导致父聊天及子代理出现 HTTP 400 的兼容问题。支持 Responses 和 Chat Completions 连接，适用于单独配置和「全部第三方 API」。
 
-          请按服务商实际支持的容量填写。固定指令和工具定义也占上下文，压缩历史后仍可能重新接近阈值；调大数字不会扩大接口的真实上限。保存后切回目标配置或「全部第三方 API」并重启 Codex 生效。
+          升级后可继续使用 V2 子代理分工和接收结果。服务商及所选模型仍需支持工具调用。
 
-          同时新增实验性双开：配置卡片上的「独立启动」可保留主窗口，打开一个拥有独立配置、聊天数据和 API 代理的 Codex 实例。停止后保留聊天；ChatGPT 可能需要单独登录。支持 macOS 和 Windows 常规桌面安装，Microsoft Store 版暂不支持。保持 AgentSwitcher 运行以维持所有 API 连接。
+          v0.3.4 fixes compatibility with third-party APIs that rejected Codex V2 subagent assignments and reports, causing HTTP 400 errors in parent and child chats. The fix supports Responses and Chat Completions connections in standalone configurations and All third-party APIs.
 
-          v0.3.3 adds Context management to each API configuration. Set context windows and automatic compaction thresholds per model, inspect the 95% usable budget, and restore defaults. Individual configurations and All third-party APIs share the same model settings. Use the provider's actual supported capacity; increasing metadata cannot expand the real limit, and fixed instructions and tool definitions still occupy context after compaction.
-
-          Experimental parallel desktop support opens one additional Codex instance with separate configuration, chats, and API proxy while keeping the primary window running. Chat data is retained after stopping; ChatGPT may need a separate sign-in. Requires a compatible macOS or regular Windows desktop installation; Microsoft Store installs are excluded. Keep AgentSwitcher running for API connections. Existing aggregate routing, usage tracking, image input, and reasoning settings are preserved.
+          V2 subagents can receive assignments and return results after upgrading. The provider and selected model must still support tool calling.
 
           - Windows x64: Intel / AMD PC；Windows arm64: ARM PC。
           - macOS x64: Intel Mac；macOS arm64: Apple Silicon (M1 及更新)。

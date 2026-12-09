@@ -7,9 +7,10 @@ import type { ApiProtocol, ApiUsageSample } from '../../shared/types';
 import { availableDeepseekModels } from '../../shared/models';
 import { normalizeProviderBaseUrl } from '../../shared/provider-url';
 import { fromChatResponse, streamChatResponse, toChatRequest, type ChatRequest } from './chat-completions';
+import { hasCollaborationMessageTools, prepareCollaborationInput } from './collaboration';
 import { BridgeRequestError as RequestError } from './errors';
 import { listenOnLoopback } from './listen';
-import { prepareRoutedInput, wrapRoutedJson, wrapRoutedStream } from './response-provenance';
+import { adaptResponsesJson, adaptResponsesStream, prepareRoutedInput } from './response-provenance';
 import { chatUsage, tapResponsesUsage, type UsageObserver } from './usage';
 
 interface BridgeListenerOptions {
@@ -305,6 +306,8 @@ export class LocalBridge {
       const provider = routes.bySlug.get(slug);
       if (!provider) throw new RequestError(400, routes.unsupportedModel);
       const { base, apiKey, protocol, upstreamModel, responseKey, profileId } = provider;
+      if (input) input = prepareCollaborationInput(input);
+      const adaptNativeResponse = input !== undefined && (responseKey !== undefined || hasCollaborationMessageTools(input));
       const observeUsage: UsageObserver | undefined = responses && profileId && this.onUsage ? (usage) => {
         if (!usage) return;
         if (usage.cachedInputTokens === null && observedUsage?.inputTokens === usage.inputTokens && observedUsage.outputTokens === usage.outputTokens) return;
@@ -381,8 +384,8 @@ export class LocalBridge {
         }
         return;
       }
-      if (responseKey && contentType.startsWith('application/json')) {
-        const payload = await wrapRoutedJson(upstream.body, responseKey, observeUsage);
+      if (adaptNativeResponse && contentType.startsWith('application/json')) {
+        const payload = await adaptResponsesJson(upstream.body, responseKey, observeUsage);
         response.writeHead(upstream.status, { 'Content-Type': contentType, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         response.end(payload);
         return;
@@ -393,10 +396,10 @@ export class LocalBridge {
         'X-Content-Type-Options': 'nosniff',
       });
       response.flushHeaders();
-      const stream = responseKey
-        ? Readable.from(wrapRoutedStream(upstream.body, responseKey, observeUsage))
+      const stream = adaptNativeResponse
+        ? Readable.from(adaptResponsesStream(upstream.body, responseKey, observeUsage))
         : Readable.fromWeb(upstream.body as ReadableStream<Uint8Array>);
-      if (observeUsage && !responseKey) await pipeline(stream, tapResponsesUsage(contentType.startsWith('text/event-stream'), observeUsage), response);
+      if (observeUsage && !adaptNativeResponse) await pipeline(stream, tapResponsesUsage(contentType.startsWith('text/event-stream'), observeUsage), response);
       else await pipeline(stream, response);
     } catch (error) {
       if (response.headersSent) {
