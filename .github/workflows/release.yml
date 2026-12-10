@@ -204,13 +204,11 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Windows 和 macOS 安装包 / Windows and macOS installers.
 
-          v0.3.4 修复第三方 API 在使用 Codex V2 子代理时拒绝任务消息和回报、导致父聊天及子代理出现 HTTP 400 的兼容问题。支持 Responses 和 Chat Completions 连接，适用于单独配置和「全部第三方 API」。
+          - 修复 Hy4 系列模型的回复可能混入内部工具调用标记的问题，覆盖 Responses 和 Chat Completions。若上游没有返回可读回复，会提示核对工具执行结果。
+          - 本机代理达到并发上限时会建议 1 秒后重试。上游返回 HTTP 429 时，会将有效的 Retry-After 转发给 Codex。
 
-          升级后可继续使用 V2 子代理分工和接收结果。服务商及所选模型仍需支持工具调用。
-
-          v0.3.4 fixes compatibility with third-party APIs that rejected Codex V2 subagent assignments and reports, causing HTTP 400 errors in parent and child chats. The fix supports Responses and Chat Completions connections in standalone configurations and All third-party APIs.
-
-          V2 subagents can receive assignments and return results after upgrading. The provider and selected model must still support tool calling.
+          - Remove leaked internal tool-call markers from Hy4 replies over Responses and Chat Completions. If the provider returns no readable reply, prompt the user to verify any tool actions.
+          - Advise a one-second retry when the local proxy reaches its concurrency limit. Forward valid Retry-After headers from upstream HTTP 429 responses to Codex.
 
           - Windows x64: Intel / AMD PC；Windows arm64: ARM PC。
           - macOS x64: Intel Mac；macOS arm64: Apple Silicon (M1 及更新)。

@@ -2,12 +2,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiUsageSample } from '../shared/types';
 import { LocalBridge, type SingleBridgeOptions } from '../electron/bridge';
+import { HY4_EMPTY_OUTPUT_NOTICE, Hy4OutputTail, cleanHy4OutputText } from '../electron/bridge/hy4-output';
 import { listenOnLoopback } from '../electron/bridge/listen';
 
 const apiKey = 'sk-provider-credential-not-for-codex';
 const token = 'local-proxy-credential-only';
 const servers: Server[] = [];
 const bridges: LocalBridge[] = [];
+const closingTags = '</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>';
+const browserFooter = '::browser-complete{title="Resolved TAPD defect"}';
 
 async function upstream(handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>): Promise<string> {
   const server = createServer((request, response) => { void handler(request, response); });
@@ -88,6 +91,74 @@ describe('generic provider Chat Completions bridge', () => {
     expect(result).toMatchObject({ object: 'response', status: 'completed', model: 'custom-fast', output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '你好', annotations: [] }] }], usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10, input_tokens_details: { cached_tokens: 2 }, output_tokens_details: { reasoning_tokens: 1 } } });
     expect(JSON.stringify(result)).not.toContain(apiKey);
     expect(JSON.stringify(received)).not.toContain(token);
+  });
+
+  it.each([
+    ['tencent/hy4-flash', `可读答复。\n${browserFooter} ${closingTags}`, '可读答复。'],
+    ['hy4', `${browserFooter}\n${closingTags}`, HY4_EMPTY_OUTPUT_NOTICE],
+    ['custom-code', `${browserFooter}\n${closingTags}`, `${browserFooter}\n${closingTags}`],
+  ])('only removes confirmed trailing tool markup from %s visible responses', async (model, content, expected) => {
+    const baseUrl = await upstream((_request, response) => reply(response, { content }));
+    const result = await post(await proxy(baseUrl, { model, models: [model] }), { model, input: 'Example', stream: false });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({ output: [{ type: 'message', content: [{ type: 'output_text', text: expected }] }] });
+  });
+
+  it('preserves example markup, mixed nonces, and directives without a confirmed tail', () => {
+    const fixtures = [
+      `Example:\n\`\`\`text\n${browserFooter}\n${closingTags}`,
+      `${closingTags}\nMore text`,
+      closingTags.replace('tool_call:6124c78e', 'tool_call:6124c78f'),
+      browserFooter,
+    ];
+    for (const content of fixtures) {
+      const tail = new Hy4OutputTail();
+      const streamed = [...content].map((delta) => tail.push(delta)).join('') + tail.finish();
+      expect(streamed).toBe(content);
+      expect(cleanHy4OutputText(content)).toBe(content);
+    }
+
+    const fenced = 'Example:\n~~~text\nDone\n~~~';
+    const content = `${fenced}\n${browserFooter}\n${closingTags}`;
+    const tail = new Hy4OutputTail();
+    expect([...content].map((delta) => tail.push(delta)).join('') + tail.finish()).toBe(fenced);
+    expect(cleanHy4OutputText(content)).toBe(fenced);
+  });
+
+  it('keeps Unicode intact at the bounded tail and across streaming deltas', () => {
+    const footer = `\n${browserFooter}\n${closingTags}`;
+    const prefix = `${'先'.repeat(800)}🧭${'中'.repeat(511 - footer.length)}`;
+    const text = `${prefix}${footer}`;
+    const chunks = [prefix.slice(0, 801), prefix.slice(801), ...footer];
+    const tail = new Hy4OutputTail();
+    const emitted = chunks.map((chunk) => tail.push(chunk)).concat(tail.finish());
+    const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+    expect(emitted.some((chunk) => loneSurrogate.test(chunk))).toBe(false);
+    expect(emitted.join('')).toBe(prefix);
+    expect(cleanHy4OutputText(text)).toBe(prefix);
+  });
+
+  it('keeps split Hy4 markup out of streamed and terminal text while preserving structured tool calls', async () => {
+    const args = JSON.stringify({ sample: closingTags });
+    const model = 'hy4';
+    const baseUrl = await upstream((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      response.write(sse({ content: '正文。\n' }));
+      response.write(sse({ tool_calls: [{ index: 0, id: 'call-fixture', function: { name: 'inspect_sample', arguments: args } }] }));
+      for (const character of `${browserFooter} ${closingTags}`) response.write(sse({ content: character }));
+      response.end(sse({}, 'tool_calls') + 'data: [DONE]\n\n');
+    });
+    const result = await post(await proxy(baseUrl, { model, models: [model] }), {
+      model, input: 'Inspect this fixture', stream: true, tools: [{ type: 'function', name: 'inspect_sample' }],
+    });
+    expect(result.status).toBe(200);
+    const frames = events(await result.text());
+    expect(frames.filter((frame) => frame.type === 'response.output_text.delta').map((frame) => frame.delta).join('')).toBe('正文。');
+    expect(frames.find((frame) => frame.type === 'response.output_text.done')).toMatchObject({ text: '正文。' });
+    expect(frames.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [
+      { type: 'message', content: [{ type: 'output_text', text: '正文。' }] },
+      { type: 'function_call', call_id: 'call-fixture', arguments: args },
+    ] } });
   });
 
   it('performs function and custom apply_patch tool round trips with namespaced tools and reasoning', async () => {

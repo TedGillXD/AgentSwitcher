@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { isCollaborationMessageTool, markPlaintextCollaborationCall } from './collaboration';
 import { BridgeRequestError } from './errors';
+import { cleanHy4OutputText, Hy4OutputTail, usesHy4ToolMarkup } from './hy4-output';
 import { chatUsage, type UsageObserver } from './usage';
 
 type ObjectValue = Record<string, unknown>;
@@ -215,8 +216,10 @@ export function fromChatResponse(value: unknown, request: ChatRequest): ObjectVa
   if (message.audio || message.function_call) malformed();
   const output: ObjectValue[] = [];
   if (typeof message.reasoning_content === 'string' && message.reasoning_content) output.push({ id: `rs_${randomUUID().replaceAll('-', '')}`, type: 'reasoning', summary: [{ type: 'summary_text', text: message.reasoning_content }] });
-  if (typeof message.content === 'string' && message.content) output.push({ id: `msg_${randomUUID().replaceAll('-', '')}`, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: message.content, annotations: [] }] });
-  else if (message.content !== null && message.content !== undefined && message.content !== '') malformed();
+  if (typeof message.content === 'string' && message.content) {
+    const text = usesHy4ToolMarkup(String(request.body.model)) ? cleanHy4OutputText(message.content) : message.content;
+    output.push({ id: `msg_${randomUUID().replaceAll('-', '')}`, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] });
+  } else if (message.content !== null && message.content !== undefined && message.content !== '') malformed();
   if (Array.isArray(message.tool_calls)) for (const call of message.tool_calls as unknown[]) {
     if (!object(call) || call.type !== 'function' || typeof call.id !== 'string' || !object(call.function) || typeof call.function.name !== 'string' || typeof call.function.arguments !== 'string') malformed();
     output.push(toolItem(call.function.name, call.function.arguments, call.id, request));
@@ -278,6 +281,7 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
   let text: ObjectValue | undefined;
   let textIndex = -1;
   let textValue = '';
+  const textTail = usesHy4ToolMarkup(String(request.body.model)) ? new Hy4OutputTail() : undefined;
   let reasoning: ObjectValue | undefined;
   let reasoningIndex = -1;
   let reasoningValue = '';
@@ -286,6 +290,18 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
     if (signal.aborted || response.destroyed) throw new Error('Cancelled');
     const event = { type, sequence_number: sequence++, ...fields };
     if (!response.write(`event: ${type}\ndata: ${JSON.stringify(event)}\n\n`)) await once(response, 'drain', { signal });
+  };
+  const emitText = async (delta: string): Promise<void> => {
+    if (!delta) return;
+    if (!text) {
+      textIndex = output.length;
+      text = { id: `msg_${randomUUID().replaceAll('-', '')}`, type: 'message', role: 'assistant', status: 'in_progress', content: [] };
+      output.push(text);
+      await emit('response.output_item.added', { output_index: textIndex, item: { ...text } });
+      await emit('response.content_part.added', { item_id: text.id, output_index: textIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+    }
+    textValue += delta;
+    await emit('response.output_text.delta', { item_id: text.id, output_index: textIndex, content_index: 0, delta });
   };
   try {
     await emit('response.created', { response: { ...envelope, output: [] } });
@@ -314,15 +330,7 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
         await emit('response.reasoning_summary_text.delta', { item_id: reasoning.id, output_index: reasoningIndex, summary_index: 0, delta: delta.reasoning_content });
       }
       if (typeof delta.content === 'string' && delta.content) {
-        if (!text) {
-          textIndex = output.length;
-          text = { id: `msg_${randomUUID().replaceAll('-', '')}`, type: 'message', role: 'assistant', status: 'in_progress', content: [] };
-          output.push(text);
-          await emit('response.output_item.added', { output_index: textIndex, item: { ...text } });
-          await emit('response.content_part.added', { item_id: text.id, output_index: textIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
-        }
-        textValue += delta.content;
-        await emit('response.output_text.delta', { item_id: text.id, output_index: textIndex, content_index: 0, delta: delta.content });
+        await emitText(textTail?.push(delta.content) ?? delta.content);
       }
       if (Array.isArray(delta.tool_calls)) for (const raw of delta.tool_calls as unknown[]) {
         if (!object(raw) || !Number.isInteger(raw.index) || (raw.index as number) < 0 || !object(raw.function)) malformed();
@@ -349,6 +357,7 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
     }
     // EOF without a terminal choice is an interrupted generation, never success.
     finish(envelope, finishReason);
+    if (textTail) await emitText(textTail.finish());
     if (reasoning) {
       const part = { type: 'summary_text', text: reasoningValue };
       reasoning.summary = [part];

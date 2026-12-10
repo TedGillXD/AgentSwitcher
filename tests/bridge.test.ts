@@ -2,6 +2,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiUsageSample } from '../shared/types';
 import { LocalBridge, type BridgeModelRoute, type SingleBridgeOptions } from '../electron/bridge';
+import { HY4_EMPTY_OUTPUT_NOTICE } from '../electron/bridge/hy4-output';
 import { listenOnLoopback } from '../electron/bridge/listen';
 
 const providerKey = 'sk-provider-secret-that-must-stay-in-main';
@@ -391,6 +392,76 @@ describe('LocalBridge credential proxy', () => {
     expect(bridge.isRunning()).toBe(false);
     expect((await bridge.start({ ...options, baseUrl, port })).port).toBe(port);
     expect(bridge.isRunning()).toBe(true);
+  });
+});
+
+describe('Hy4 Responses output', () => {
+  const tail = '</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>';
+  const leaked = `::browser-complete{title="Fixture completion claim"}\n${tail}`;
+  const realTool = {
+    type: 'function_call', id: 'fc_fixture', call_id: 'call_fixture', name: 'inspect_fixture',
+    arguments: JSON.stringify({ expectedLiteral: tail }), status: 'completed',
+  };
+
+  it('cleans the confirmed tool trailer from Hy4 JSON text only', async () => {
+    const normal = 'The fixture was inspected.';
+    const upstreamText = `${normal}\n\n${leaked}`;
+    const baseUrl = await upstream((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: upstreamText }] }, realTool,
+      ] }));
+    });
+    for (const [model, text] of [['hy4', normal], ['another-model', upstreamText]] as const) {
+      const { url } = await proxy(baseUrl, { model, models: [model], protocol: 'responses' });
+      const response = await post(url, { input: 'Check the fixture.', model });
+      expect(response.status).toBe(200);
+      expect((await response.json()).output).toEqual([
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }, realTool,
+      ]);
+    }
+  });
+
+  it.each([
+    ['leaked tool text only', leaked, HY4_EMPTY_OUTPUT_NOTICE, 'part'],
+    ['literal text without the trailer', 'Literally ::browser-complete{title="Example"}', 'Literally ::browser-complete{title="Example"}', 'part'],
+    ['leaked text without text and part done events', leaked, HY4_EMPTY_OUTPUT_NOTICE, 'item'],
+    ['leaked text finalized only in the response snapshot', leaked, HY4_EMPTY_OUTPUT_NOTICE, 'response'],
+  ])('keeps Hy4 SSE deltas and snapshots consistent for %s', async (_scenario, rawText, expected, terminal) => {
+    const position = { item_id: 'message_fixture', output_index: 0, content_index: 0 };
+    const part = { type: 'output_text', text: rawText, annotations: [] };
+    const item = { type: 'message', role: 'assistant', id: position.item_id, content: [part] };
+    const deltas = rawText.match(/.{1,5}|\n/g) ?? [];
+    const frames = [
+      ...deltas.map(delta => ({ type: 'response.output_text.delta', ...position, delta })),
+      ...(terminal === 'part' ? [
+        { type: 'response.output_text.done', ...position, text: rawText },
+        { type: 'response.content_part.done', ...position, part },
+      ] : []),
+      ...(terminal !== 'response' ? [{ type: 'response.output_item.done', output_index: 0, item }] : []),
+      { type: 'response.output_item.done', output_index: 1, item: realTool },
+      { type: 'response.completed', response: { output: [item, realTool] } },
+    ];
+    const baseUrl = await upstream((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const body = Buffer.from(frames.map((frame, sequence_number) =>
+        `event: ${frame.type}\r\ndata: ${JSON.stringify({ sequence_number, ...frame })}\r\n\r\n`).join(''));
+      for (let offset = 0; offset < body.length; offset += 41) response.write(body.subarray(offset, offset + 41));
+      response.end();
+    });
+    const model = 'hy4-flash';
+    const { url } = await proxy(baseUrl, { model, models: [model], protocol: 'auto' });
+    const response = await post(url, { input: 'Check the fixture.', model, stream: true });
+    expect(response.status).toBe(200);
+    const events = (await response.text()).split('\r\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+    expect(events.map(e => e.sequence_number)).toEqual(events.map((_, index) => index));
+    expect(events.filter(e => e.type === 'response.output_text.delta').map(e => e.delta).join('')).toBe(expected);
+    if (terminal === 'part') {
+      expect(events.find(e => e.type === 'response.output_text.done').text).toBe(expected);
+      expect(events.find(e => e.type === 'response.content_part.done').part.text).toBe(expected);
+    }
+    if (terminal !== 'response') expect(events.find(e => e.type === 'response.output_item.done').item.content[0].text).toBe(expected);
+    expect(events.at(-1).response.output).toEqual([{ ...item, content: [{ ...part, text: expected }] }, realTool]);
   });
 });
 

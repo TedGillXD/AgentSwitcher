@@ -9,6 +9,7 @@ import { normalizeProviderBaseUrl } from '../../shared/provider-url';
 import { fromChatResponse, streamChatResponse, toChatRequest, type ChatRequest } from './chat-completions';
 import { hasCollaborationMessageTools, prepareCollaborationInput } from './collaboration';
 import { BridgeRequestError as RequestError } from './errors';
+import { usesHy4ToolMarkup } from './hy4-output';
 import { listenOnLoopback } from './listen';
 import { adaptResponsesJson, adaptResponsesStream, prepareRoutedInput } from './response-provenance';
 import { chatUsage, tapResponsesUsage, type UsageObserver } from './usage';
@@ -123,14 +124,34 @@ function bindModelRoutes(options: BridgeOptions): ModelRoutes {
   return { bySlug, localModels: false, unsupportedModel };
 }
 
-function json(response: ServerResponse, status: number, message: string): void {
+const MAX_RETRY_AFTER_SECONDS = 86_400;
+
+/** Preserve meaningful server advice without accepting oversized or malformed headers. */
+function providerRetryAfter(response: Response): string | undefined {
+  const raw = response.headers.get('retry-after');
+  if (raw === null || raw.length > 64) return undefined;
+  const value = raw.replace(/^[ \t]+|[ \t]+$/g, '');
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) && seconds <= MAX_RETRY_AFTER_SECONDS ? value : undefined;
+  }
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return undefined;
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toUTCString() !== value ||
+      timestamp - Date.now() > MAX_RETRY_AFTER_SECONDS * 1000) return undefined;
+  return value;
+}
+
+function json(response: ServerResponse, status: number, message: string,
+  options: { code?: 'local_proxy_busy' | 'provider_rate_limited'; retryAfter?: string } = {}): void {
   if (response.destroyed || response.writableEnded) return;
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...(options.retryAfter !== undefined ? { 'Retry-After': options.retryAfter } : {}),
   });
-  response.end(JSON.stringify({ error: { message, type: 'agent_switcher_proxy_error' } }));
+  response.end(JSON.stringify({ error: { message, type: 'agent_switcher_proxy_error', ...(options.code ? { code: options.code } : {}) } }));
 }
 
 function authenticated(header: string | undefined, token: string): boolean {
@@ -283,7 +304,7 @@ export class LocalBridge {
         return;
       }
       if (this.controllers.size >= 8) {
-        json(response, 429, 'The local proxy is busy. Try again shortly.');
+        json(response, 429, 'The local proxy is busy. Try again shortly.', { code: 'local_proxy_busy', retryAfter: '1' });
         request.resume();
         return;
       }
@@ -307,7 +328,8 @@ export class LocalBridge {
       if (!provider) throw new RequestError(400, routes.unsupportedModel);
       const { base, apiKey, protocol, upstreamModel, responseKey, profileId } = provider;
       if (input) input = prepareCollaborationInput(input);
-      const adaptNativeResponse = input !== undefined && (responseKey !== undefined || hasCollaborationMessageTools(input));
+      const cleanHy4Output = input !== undefined && usesHy4ToolMarkup(upstreamModel);
+      const adaptNativeResponse = input !== undefined && (responseKey !== undefined || cleanHy4Output || hasCollaborationMessageTools(input));
       const observeUsage: UsageObserver | undefined = responses && profileId && this.onUsage ? (usage) => {
         if (!usage) return;
         if (usage.cachedInputTokens === null && observedUsage?.inputTokens === usage.inputTokens && observedUsage.outputTokens === usage.outputTokens) return;
@@ -343,13 +365,14 @@ export class LocalBridge {
         upstream = await send('chat/completions', JSON.stringify(chat.body));
       }
       if (!upstream.ok) {
+        const retryAfter = upstream.status === 429 ? providerRetryAfter(upstream) : undefined;
         await upstream.body?.cancel();
         const message = upstream.status === 401 || upstream.status === 403
           ? 'The provider rejected the API key. Check the saved key and its permissions.'
           : upstream.status === 429
             ? 'The provider rate limit was reached. Try again later.'
             : `The provider returned HTTP ${upstream.status}.`;
-        json(response, upstream.status, message);
+        json(response, upstream.status, message, upstream.status === 429 ? { code: 'provider_rate_limited', retryAfter } : {});
         return;
       }
       if (!upstream.body) throw new RequestError(502, 'The provider returned an empty response.');
@@ -385,7 +408,7 @@ export class LocalBridge {
         return;
       }
       if (adaptNativeResponse && contentType.startsWith('application/json')) {
-        const payload = await adaptResponsesJson(upstream.body, responseKey, observeUsage);
+        const payload = await adaptResponsesJson(upstream.body, responseKey, observeUsage, cleanHy4Output);
         response.writeHead(upstream.status, { 'Content-Type': contentType, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         response.end(payload);
         return;
@@ -397,7 +420,7 @@ export class LocalBridge {
       });
       response.flushHeaders();
       const stream = adaptNativeResponse
-        ? Readable.from(adaptResponsesStream(upstream.body, responseKey, observeUsage))
+        ? Readable.from(adaptResponsesStream(upstream.body, responseKey, observeUsage, cleanHy4Output))
         : Readable.fromWeb(upstream.body as ReadableStream<Uint8Array>);
       if (observeUsage && !adaptNativeResponse) await pipeline(stream, tapResponsesUsage(contentType.startsWith('text/event-stream'), observeUsage), response);
       else await pipeline(stream, response);

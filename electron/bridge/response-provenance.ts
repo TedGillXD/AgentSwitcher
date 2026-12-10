@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { markPlaintextCollaborationCall } from './collaboration';
 import { BridgeRequestError } from './errors';
+import { cleanHy4OutputText, Hy4OutputTail } from './hy4-output';
 import { MAX_SSE_FRAME_LENGTH, parseSseFrame, SSE_FRAME_BREAK, SSE_LINE_BREAK } from './sse';
 import { responsesEventUsage, responsesUsage, type UsageObserver } from './usage';
 
@@ -67,10 +68,23 @@ export function prepareRoutedInput(input: Record<string, unknown>, key?: Buffer)
   return { ...input, input: history };
 }
 
-function adaptItem(item: unknown, key?: Buffer): boolean {
+function cleanText(value: Record<string, unknown>): boolean {
+  if (typeof value.text !== 'string') return false;
+  const clean = cleanHy4OutputText(value.text);
+  if (clean === value.text) return false;
+  value.text = clean;
+  return true;
+}
+
+function adaptItem(item: unknown, key?: Buffer, cleanHy4 = false): boolean {
   if (!object(item)) return false;
   // Codex treats the empty list on collaboration calls as an explicit plaintext delivery marker.
   let changed = markPlaintextCollaborationCall(item);
+  if (cleanHy4 && item.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
+    for (const part of item.content as unknown[]) {
+      if (object(part) && part.type === 'output_text' && cleanText(part)) changed = true;
+    }
+  }
   if (!key) return changed;
   if (typeof item.encrypted_content === 'string' && item.encrypted_content) {
     item.encrypted_content = wrap(item.encrypted_content, key);
@@ -83,17 +97,17 @@ function adaptItem(item: unknown, key?: Buffer): boolean {
   return changed;
 }
 
-function adaptEnvelope(value: unknown, key?: Buffer): boolean {
+function adaptEnvelope(value: unknown, key?: Buffer, cleanHy4 = false): boolean {
   if (!object(value)) return false;
   const envelope = object(value.response) ? value.response : value;
-  let changed = adaptItem(value.item, key);
+  let changed = adaptItem(value.item, key, cleanHy4);
   if (Array.isArray(envelope.output)) {
-    for (const item of envelope.output as unknown[]) if (adaptItem(item, key)) changed = true;
+    for (const item of envelope.output as unknown[]) if (adaptItem(item, key, cleanHy4)) changed = true;
   }
   return changed;
 }
 
-export async function adaptResponsesJson(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver): Promise<Buffer | string> {
+export async function adaptResponsesJson(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver, cleanHy4 = false): Promise<Buffer | string> {
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -110,26 +124,98 @@ export async function adaptResponsesJson(body: ReadableStream<Uint8Array>, key?:
     try { parsed = JSON.parse(raw.toString('utf8')); }
     catch { throw new BridgeRequestError(502, 'The provider returned invalid Responses JSON.'); }
     observeUsage?.(responsesUsage(parsed));
-    return adaptEnvelope(parsed, key) ? JSON.stringify(parsed) : raw;
+    return adaptEnvelope(parsed, key, cleanHy4) ? JSON.stringify(parsed) : raw;
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
 
-function adaptFrame(frame: string, key?: Buffer, observeUsage?: UsageObserver): string {
+interface TextPosition {
+  item_id: unknown;
+  output_index: unknown;
+  content_index: unknown;
+}
+
+function textPositionKey(position: TextPosition): string {
+  return JSON.stringify([position.item_id ?? position.output_index, position.content_index]);
+}
+
+class Hy4ResponsesText {
+  private readonly tails = new Map<string, Hy4OutputTail>();
+  private addedEvents = 0;
+
+  private finishPart(position: TextPosition, before: Record<string, unknown>[]): void {
+    const key = textPositionKey(position);
+    const delta = this.tails.get(key)?.finish();
+    this.tails.delete(key);
+    if (delta) before.push({ type: 'response.output_text.delta', ...position, delta });
+  }
+
+  private finishItem(item: unknown, outputIndex: unknown, before: Record<string, unknown>[]): void {
+    if (!object(item) || item.type !== 'message' || item.role !== 'assistant' || !Array.isArray(item.content)) return;
+    item.content.forEach((part: unknown, index: number) => {
+      if (object(part) && part.type === 'output_text') {
+        this.finishPart({ item_id: item.id, output_index: outputIndex, content_index: index }, before);
+      }
+    });
+  }
+
+  adapt(value: Record<string, unknown>, event?: string): { changed: boolean; before: Record<string, unknown>[] } {
+    const type = value.type ?? event;
+    const position = { item_id: value.item_id, output_index: value.output_index, content_index: value.content_index };
+    let changed = false;
+    const before: Record<string, unknown>[] = [];
+    if (type === 'response.output_text.delta' && typeof value.delta === 'string') {
+      const key = textPositionKey(position);
+      const tail = this.tails.get(key) ?? new Hy4OutputTail();
+      this.tails.set(key, tail);
+      const visible = tail.push(value.delta);
+      if (visible !== value.delta) {
+        value.delta = visible;
+        changed = true;
+      }
+    }
+    const outputPart = object(value.part) && value.part.type === 'output_text' ? value.part : undefined;
+    if (type === 'response.output_text.done' || (type === 'response.content_part.done' && outputPart)) {
+      this.finishPart(position, before);
+      changed = cleanText(outputPart ?? value);
+    } else if (type === 'response.output_item.done') {
+      this.finishItem(value.item, value.output_index, before);
+    } else if (type === 'response.completed' && object(value.response) && Array.isArray(value.response.output)) {
+      value.response.output.forEach((item: unknown, index: number) => this.finishItem(item, index, before));
+    }
+    // Flush withheld visible text before the done event and keep sequence numbers ordered.
+    const sequence = value.sequence_number;
+    for (const delta of before) {
+      if (typeof sequence === 'number') delta.sequence_number = sequence + this.addedEvents;
+      this.addedEvents++;
+    }
+    if (typeof sequence === 'number' && this.addedEvents) {
+      value.sequence_number = sequence + this.addedEvents;
+      changed = true;
+    }
+    return { changed, before };
+  }
+}
+
+function adaptFrame(frame: string, key?: Buffer, observeUsage?: UsageObserver, hy4Text?: Hy4ResponsesText): string {
   const parsed = parseSseFrame(frame);
   if (!parsed) return frame;
   const { value, other, dataStart, event } = parsed;
   observeUsage?.(responsesEventUsage(value, event));
-  if (!adaptEnvelope(value, key)) return frame;
+  const visible = hy4Text && object(value) ? hy4Text.adapt(value, event) : undefined;
+  if (!adaptEnvelope(value, key, hy4Text !== undefined) && !visible?.changed && !visible?.before.length) return frame;
+  const newline = SSE_LINE_BREAK.exec(frame)?.[0] ?? '\n';
   other.splice(dataStart, 0, `data: ${JSON.stringify(value)}`);
-  return other.join(SSE_LINE_BREAK.exec(frame)?.[0] ?? '\n');
+  const prefix = visible?.before.map(delta => `event: response.output_text.delta${newline}data: ${JSON.stringify(delta)}${newline}${newline}`).join('') ?? '';
+  return prefix + other.join(newline);
 }
 
-export async function* adaptResponsesStream(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver): AsyncGenerator<string> {
+export async function* adaptResponsesStream(body: ReadableStream<Uint8Array>, key?: Buffer, observeUsage?: UsageObserver, cleanHy4 = false): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const hy4Text = cleanHy4 ? new Hy4ResponsesText() : undefined;
   let pending = '';
   try {
     for (;;) {
@@ -138,13 +224,13 @@ export async function* adaptResponsesStream(body: ReadableStream<Uint8Array>, ke
       let separator: RegExpExecArray | null;
       while ((separator = SSE_FRAME_BREAK.exec(pending))) {
         if (separator.index > MAX_SSE_FRAME_LENGTH) throw new BridgeRequestError(502, 'The provider response event is too large.');
-        yield adaptFrame(pending.slice(0, separator.index), key, observeUsage) + separator[0];
+        yield adaptFrame(pending.slice(0, separator.index), key, observeUsage, hy4Text) + separator[0];
         pending = pending.slice(separator.index + separator[0].length);
       }
       if (pending.length > MAX_SSE_FRAME_LENGTH) throw new BridgeRequestError(502, 'The provider response event is too large.');
       if (done) break;
     }
-    if (pending) yield adaptFrame(pending, key, observeUsage);
+    if (pending) yield adaptFrame(pending, key, observeUsage, hy4Text);
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
