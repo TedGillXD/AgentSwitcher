@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import type { ApiProfileConfig, AppState, ConnectionInput, ConnectionResult, ProfileId, SaveProfileInput, SaveSettingsInput, SwitchResult } from '../shared/types';
+import type { ApiProfileConfig, ApiProtocol, AppState, ConnectionInput, ConnectionResult, ProfileId, SaveProfileInput, SaveSettingsInput, SwitchResult } from '../shared/types';
 import { PROVIDER_PRESETS } from '../shared/provider-presets';
 import { ALL_API_PROFILE_ID, availableDeepseekModels, profileModelReasoning } from '../shared/models';
 import { activeProfile, catalogFile, chatgptConfig, configHash, managedApiConfig, managedEndpoint, snapshotConfig, snapshotModelSelection, usesManagedCatalog } from './config';
@@ -13,6 +13,7 @@ import { LocalStore, profileApiKey, validateBaseUrl, validateProfile, validateSe
 import type { CodexInstallation, CodexProcess } from './platform/codex-process';
 import type { BridgeModelRoute, BridgeOptions, LocalBridge } from './bridge';
 import type { SecondaryInstanceManager } from './secondary-instance';
+import { probeCodeBuddy } from './bridge/codebuddy-probe';
 
 export interface ServiceOptions {
   store: LocalStore;
@@ -230,6 +231,7 @@ export class ProfileService {
       let modelIds = input.modelIds;
       if (!modelIds?.length) {
         if (!apiKey) throw new AppError('API_KEY_REQUIRED');
+        if (input.protocol === 'codebuddy') throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
         const result = await this.queryModels(baseUrl, apiKey);
         if (!result.ok) {
           const preset = PROVIDER_PRESETS.find((preset) => preset.preset === input.preset && preset.baseUrl === baseUrl);
@@ -442,7 +444,11 @@ export class ProfileService {
       const key = input?.apiKey?.trim() || (profile ? profileApiKey(this.options.store.getSecrets(), profile.id) : undefined);
       if (!key) throw new AppError('API_KEY_REQUIRED');
       const base = this.normalizeBase(input?.baseUrl ?? profile?.baseUrl ?? '');
-      const result = await this.queryModels(base, key);
+      const protocol = input?.protocol ?? profile?.protocol ?? 'auto';
+      if (!['auto', 'responses', 'chat_completions', 'codebuddy'].includes(protocol)) throw new AppError('INVALID_PROFILE');
+      const model = input?.model || (base === profile?.baseUrl ? profile?.defaultModel : undefined);
+      const knownModels = base === profile?.baseUrl && protocol === profile.protocol ? profile.modelIds : undefined;
+      const result = await this.queryModels(base, key, protocol, model, knownModels);
       if (result.ok && input?.model && !result.models?.includes(input.model)) throw new AppError('MODEL_NOT_FOUND');
       return { ...result, latencyMs: Math.round(performance.now() - start) };
     } catch (error) { return { ok: false, latencyMs: Math.round(performance.now() - start), error: errorCode(error) }; }
@@ -450,10 +456,18 @@ export class ProfileService {
   private normalizeBase(input: string): string {
     return validateBaseUrl(input.trim().replace(/\/(?:chat\/completions|responses|models)\/?$/, ''));
   }
-  private async queryModels(base: string, key: string): Promise<ConnectionResult> {
+  private async queryModels(base: string, key: string, protocol?: ApiProtocol, model?: string, knownModels?: string[]): Promise<ConnectionResult> {
     const start = performance.now();
     if (key.length > 4096 || /[\r\n\x00]/.test(key)) throw new AppError('INVALID_SETTINGS');
     try {
+      if (protocol === 'codebuddy') {
+        const models = knownModels ?? [];
+        const selected = model || models[0] || '';
+        if (!selected) throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(selected)) throw new AppError('INVALID_PROFILE');
+        await probeCodeBuddy(base, key, selected);
+        return { ok: true, latencyMs: Math.round(performance.now() - start), models: [...new Set([...models, selected])], modelsSource: 'configured' };
+      }
       const response = await fetch(base + '/models', { headers: { Authorization: 'Bearer ' + key }, redirect: 'error', signal: AbortSignal.timeout(10000) });
       if (!response.ok) {
         await response.body?.cancel();

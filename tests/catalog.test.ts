@@ -56,6 +56,26 @@ describe('DeepSeek model catalog', () => {
 });
 
 describe('generic API profile model catalog', () => {
+  it('preserves manually configured capabilities for a CodeBuddy gateway in an aggregate catalog', () => {
+    const profile = {
+      id: 'gateway', name: 'Gateway', preset: 'custom' as const,
+      baseUrl: 'https://gateway.example/v2', protocol: 'codebuddy' as const,
+      modelIds: ['manual-model'], defaultModel: 'manual-model',
+      imageInputOverrides: { 'manual-model': true }, reasoningEfforts: { 'manual-model': ['medium', 'high'] as ('medium' | 'high')[] },
+      modelContextSettings: { 'manual-model': { contextWindow: 300000, autoCompactTokenLimit: 250000 } },
+    };
+    const member = codexApiProfile(profile);
+    const result = JSON.parse(codexModelCatalog({ id: ALL_API_PROFILE_ID, name: 'All APIs', models: [
+      ...member.models.map((model) => ({ ...model, slug: `gateway/${model.slug}` })),
+      ...codexApiProfile({ ...profile, id: 'other', imageInputOverrides: undefined, reasoningEfforts: undefined, modelContextSettings: undefined })
+        .models.map((model) => ({ ...model, slug: `other/${model.slug}` })),
+    ] })).models;
+    expect(result).toMatchObject([
+      { slug: 'gateway/manual-model', input_modalities: ['text', 'image'], supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }], context_window: 300000, auto_compact_token_limit: 250000 },
+      { slug: 'other/manual-model', input_modalities: ['text'], supported_reasoning_levels: [], context_window: 131072, auto_compact_token_limit: null },
+    ]);
+  });
+
   it('publishes explicitly configured image input without claiming original-detail or changing context limits', () => {
     const models = JSON.parse(profileModelCatalog({
       id: 'custom', name: 'Custom', preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',

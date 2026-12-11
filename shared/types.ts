@@ -3,7 +3,7 @@ import type { ReasoningEffort } from './models';
 export type Language = 'zh-CN' | 'en';
 export type ProfileId = string;
 export type View = 'profiles' | 'settings';
-export type ApiProtocol = 'auto' | 'responses' | 'chat_completions';
+export type ApiProtocol = 'auto' | 'responses' | 'chat_completions' | 'codebuddy';
 export type ProviderPreset = 'deepseek' | 'glm' | 'kimi' | 'custom';
 
 export interface ModelContextSettings {
@@ -111,6 +111,7 @@ export interface ConnectionResult {
   latencyMs: number;
   error?: string;
   models?: string[];
+  modelsSource?: 'configured';
 }
 
 export interface ApiUsageSample {

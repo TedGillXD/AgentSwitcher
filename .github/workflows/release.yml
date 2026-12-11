@@ -204,11 +204,13 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Windows 和 macOS 安装包 / Windows and macOS installers.
 
-          - 修复 Hy4 系列模型的回复可能混入内部工具调用标记的问题，覆盖 Responses 和 Chat Completions。若上游没有返回可读回复，会提示核对工具执行结果。
-          - 本机代理达到并发上限时会建议 1 秒后重试。上游返回 HTTP 429 时，会将有效的 Retry-After 转发给 Codex。
+          - 自定义配置新增 CodeBuddy 网关协议，可手动填写兼容网关地址、API Key 和模型 ID。
+          - 支持流式回复、图片输入、工具调用及子代理，并兼容「全部第三方 API」。模型能力可在高级选项中按需配置。
+          - 连接验证会向所选模型发送简短请求，输出最多 16 tokens，按服务商规则计费。
 
-          - Remove leaked internal tool-call markers from Hy4 replies over Responses and Chat Completions. If the provider returns no readable reply, prompt the user to verify any tool actions.
-          - Advise a one-second retry when the local proxy reaches its concurrency limit. Forward valid Retry-After headers from upstream HTTP 429 responses to Codex.
+          - Add a CodeBuddy gateway protocol for custom connections with a user-provided endpoint, API key, and model IDs.
+          - Support streaming replies, image input, tool calls, subagents, and All third-party APIs. Model capabilities are configurable in Advanced options.
+          - Connection testing sends a short request to the selected model with at most 16 output tokens, billed by the provider.
 
           - Windows x64: Intel / AMD PC；Windows arm64: ARM PC。
           - macOS x64: Intel Mac；macOS arm64: Apple Silicon (M1 及更新)。

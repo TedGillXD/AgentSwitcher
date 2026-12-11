@@ -273,7 +273,7 @@ async function* chatChunks(body: ReadableStream<Uint8Array>): AsyncGenerator<unk
 }
 
 /** Produce Responses events Codex can consume, with stable item IDs and indexes. */
-export async function streamChatResponse(body: ReadableStream<Uint8Array>, request: ChatRequest, response: ServerResponse, signal: AbortSignal, observeUsage?: UsageObserver): Promise<void> {
+export async function streamChatResponse(body: ReadableStream<Uint8Array>, request: ChatRequest, response: ServerResponse, signal: AbortSignal, observeUsage?: UsageObserver, normalizeChunk?: (value: unknown) => unknown): Promise<void> {
   let sequence = 0;
   const envelope = responseEnvelope(request);
   const output: ObjectValue[] = [];
@@ -306,7 +306,8 @@ export async function streamChatResponse(body: ReadableStream<Uint8Array>, reque
   try {
     await emit('response.created', { response: { ...envelope, output: [] } });
     await emit('response.in_progress', { response: { ...envelope, output: [] } });
-    for await (const chunk of chatChunks(body)) {
+    for await (const value of chatChunks(body)) {
+      const chunk = normalizeChunk ? normalizeChunk(value) : value;
       if (!object(chunk) || chunk.error || !Array.isArray(chunk.choices) || chunk.choices.length > 1) malformed();
       if (chunk.usage) envelope.usage = usage(chunk.usage);
       if (chunk.choices.length === 0) { observeUsage?.(chatUsage(chunk)); continue; }

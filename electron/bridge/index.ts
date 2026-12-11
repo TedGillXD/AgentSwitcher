@@ -7,6 +7,7 @@ import type { ApiProtocol, ApiUsageSample } from '../../shared/types';
 import { availableDeepseekModels } from '../../shared/models';
 import { normalizeProviderBaseUrl } from '../../shared/provider-url';
 import { fromChatResponse, streamChatResponse, toChatRequest, type ChatRequest } from './chat-completions';
+import { codeBuddyHeaders, normalizeCodeBuddyResponseChunk, prepareCodeBuddyRequest } from './codebuddy';
 import { hasCollaborationMessageTools, prepareCollaborationInput } from './collaboration';
 import { BridgeRequestError as RequestError } from './errors';
 import { usesHy4ToolMarkup } from './hy4-output';
@@ -79,7 +80,7 @@ function bindUpstream(baseUrl: string, apiKey: string, protocol?: ApiProtocol): 
   if (typeof apiKey !== 'string' || !apiKey || /[\r\n\x00]/.test(apiKey)) {
     throw new Error('The local proxy credentials or model are invalid.');
   }
-  if (protocol !== undefined && !['responses', 'chat_completions', 'auto'].includes(protocol)) {
+  if (protocol !== undefined && !['responses', 'chat_completions', 'auto', 'codebuddy'].includes(protocol)) {
     throw new Error('The local proxy protocol or model list is invalid.');
   }
   return { base, apiKey, protocol };
@@ -297,7 +298,7 @@ export class LocalBridge {
         request.resume();
         return;
       }
-      if (models && routes.localModels) {
+      if (models && (routes.localModels || routes.bySlug.get(options.model)?.protocol === 'codebuddy')) {
         const data = [...routes.bySlug.keys()].map((id) => ({ id, object: 'model', created: 0, owned_by: 'agent-switcher' }));
         response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         response.end(JSON.stringify({ object: 'list', data }));
@@ -338,6 +339,9 @@ export class LocalBridge {
       const toChat = (payload: Record<string, unknown>): ChatRequest =>
         toChatRequest(responseKey ? prepareRoutedInput(payload) : payload, upstreamModel, slug);
       const signal = controller.signal;
+      const sessionId = input?.prompt_cache_key ?? request.headers.session_id ?? request.headers['x-conversation-id'];
+      const conversationId = typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 1024
+        ? createHmac('sha256', apiKey).update(sessionId).digest('hex') : undefined;
       const send = async (route: string, payload: string | undefined): Promise<Response> => {
         const target = new URL(base);
         target.pathname = `${target.pathname.replace(/\/$/, '')}/${route}`;
@@ -345,8 +349,10 @@ export class LocalBridge {
           method: request.method,
           headers: {
             Authorization: `Bearer ${apiKey}`,
-            Accept: 'application/json, text/event-stream',
-            ...(payload ? { 'Content-Type': 'application/json' } : {}),
+            ...(protocol === 'codebuddy' ? codeBuddyHeaders(conversationId) : {
+              Accept: 'application/json, text/event-stream',
+              ...(payload ? { 'Content-Type': 'application/json' } : {}),
+            }),
           },
           body: payload,
           redirect: 'error',
@@ -354,7 +360,8 @@ export class LocalBridge {
         });
       };
       let chat: ChatRequest | undefined;
-      if (protocol === 'chat_completions' && input) chat = toChat(input);
+      if ((protocol === 'chat_completions' || protocol === 'codebuddy') && input) chat = toChat(input);
+      if (protocol === 'codebuddy' && chat) chat = prepareCodeBuddyRequest(chat);
       const payload = chat?.body ?? (input && { ...(responseKey ? prepareRoutedInput(input, responseKey) : input), model: upstreamModel });
       let upstream = await send(models ? 'models' : chat ? 'chat/completions' : 'responses', payload && JSON.stringify(payload));
       // A transport failure, authentication error, rate limit, or server error
@@ -389,7 +396,8 @@ export class LocalBridge {
           }
           response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
           response.flushHeaders();
-          await streamChatResponse(upstream.body, chat, response, signal, observeUsage);
+          await streamChatResponse(upstream.body, chat, response, signal, observeUsage,
+            protocol === 'codebuddy' ? normalizeCodeBuddyResponseChunk : undefined);
         } else {
           if (!contentType.startsWith('application/json')) {
             await upstream.body.cancel();
@@ -400,6 +408,7 @@ export class LocalBridge {
             if (signal.aborted) throw error;
             throw new RequestError(502, 'The provider returned invalid JSON.');
           }
+          if (protocol === 'codebuddy') value = normalizeCodeBuddyResponseChunk(value);
           observeUsage?.(chatUsage(value));
           const converted = fromChatResponse(value, chat);
           response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });

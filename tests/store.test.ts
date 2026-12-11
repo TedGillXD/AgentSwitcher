@@ -272,6 +272,49 @@ function apiProfile(id = 'glm'): ApiProfileConfig {
 }
 
 describe('multiple API profile persistence and migration', () => {
+  it('normalizes an older development gateway preset while preserving only its explicitly saved settings', async () => {
+    const codec = aesCodec();
+    const store = new LocalStore(storePath, codec, settings);
+    const profile: ApiProfileConfig = {
+      id: 'gateway', name: 'My gateway', preset: 'custom', protocol: 'codebuddy',
+      baseUrl: 'https://gateway.example/custom-path', modelIds: ['user-model'], defaultModel: 'user-model',
+      reasoningEfforts: { 'user-model': ['low'] }, imageInputOverrides: { 'user-model': false },
+      modelContextSettings: { 'user-model': { contextWindow: 250000, autoCompactTokenLimit: 200000 } },
+    };
+    await store.update(settings, { apiKeys: { gateway: 'sk-existing-gateway-fixture' } }, null, [profile]);
+    const data = JSON.parse(await readFile(storePath, 'utf8'));
+    data.profiles[0].preset = 'codebuddy';
+    const original = JSON.stringify(data);
+    await writeFile(storePath, original);
+    const restored = new LocalStore(storePath, codec, settings);
+    await restored.load();
+    expect(restored.profiles).toEqual([profile]);
+    expect(profileApiKey(restored.getSecrets(), 'gateway')).toBe('sk-existing-gateway-fixture');
+    expect(await readFile(storePath, 'utf8')).toBe(original);
+    await restored.update(restored.settings);
+    expect(JSON.parse(await readFile(storePath, 'utf8')).profiles).toEqual([profile]);
+  });
+
+  it('round-trips a manually configured CodeBuddy gateway without provider defaults', async () => {
+    const codec = aesCodec();
+    const store = new LocalStore(storePath, codec, settings);
+    const profile: ApiProfileConfig = {
+      id: 'codebuddy', name: 'Gateway', preset: 'custom',
+      baseUrl: 'https://gateway.example/v2', protocol: 'codebuddy',
+      modelIds: ['manual-model', 'second-model'], defaultModel: 'manual-model',
+      reasoningEfforts: { 'manual-model': ['medium', 'high'] }, imageInputOverrides: { 'manual-model': true },
+      modelContextSettings: { 'manual-model': { contextWindow: 300000 } },
+    };
+    await store.update(settings, { apiKeys: { codebuddy: 'sk-codebuddy-fixture-private' } }, null, [profile]);
+    const restored = new LocalStore(storePath, codec, settings);
+    await restored.load();
+    expect(restored.profiles).toEqual([profile]);
+    expect(profileApiKey(restored.getSecrets(), 'codebuddy')).toBe('sk-codebuddy-fixture-private');
+    const raw = await readFile(storePath, 'utf8');
+    expect(raw).not.toContain('sk-codebuddy-fixture-private');
+    expect(JSON.parse(raw).version).toBe(2);
+  });
+
   it('round-trips model context settings and exposes detached copies', async () => {
     const codec = aesCodec();
     const store = new LocalStore(storePath, codec, settings);
@@ -419,6 +462,11 @@ describe('multiple API profile persistence and migration', () => {
 });
 
 describe('API profile validation', () => {
+  it('allows the CodeBuddy wire protocol on a custom profile without forcing its preset', () => {
+    const profile = validateProfile({ ...apiProfile(), preset: 'custom', protocol: 'codebuddy', baseUrl: 'https://gateway.example/v2' }, 'gateway');
+    expect(profile).toMatchObject({ preset: 'custom', protocol: 'codebuddy', baseUrl: 'https://gateway.example/v2' });
+  });
+
   it('normalizes empty context settings and accepts only integer limits within the usable window', () => {
     expect(validateProfile({ ...apiProfile(), modelContextSettings: {} }, 'glm')).not.toHaveProperty('modelContextSettings');
     expect(validateProfile({ ...apiProfile(), modelContextSettings: { 'glm-fixture': {} } }, 'glm')).not.toHaveProperty('modelContextSettings');

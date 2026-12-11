@@ -109,6 +109,73 @@ afterEach(async () => {
   }
 });
 
+describe('CodeBuddy profiles', () => {
+  const probeResponse = () => new Response([
+    'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}',
+    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+    'data: [DONE]',
+  ].join('\n\n') + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+
+  it('saves manual gateway settings without inference and restores the protocol and encrypted key', async () => {
+    const f = await fixture();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const modelIds = ['gateway-fast', 'gateway-pro'];
+    const profile = await createProfile(f, { protocol: 'codebuddy', baseUrl: 'https://gateway.example/v2', modelIds, defaultModel: 'gateway-fast', apiKey: 'sk-codebuddy-fixture' });
+    expect(profile).toMatchObject({ preset: 'custom', protocol: 'codebuddy', defaultModel: 'gateway-fast', modelIds });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const reloaded = new LocalStore(f.storePath, codec, f.settings);
+    await reloaded.load();
+    expect(reloaded.profiles.find((entry) => entry.id === profile.id)).toEqual(f.store.profiles.find((entry) => entry.id === profile.id));
+    expect(reloaded.getSecrets().apiKeys?.[profile.id]).toBe('sk-codebuddy-fixture');
+    expect(await readConfig(f.storePath)).not.toContain('sk-codebuddy-fixture');
+    await f.service.switchProfile(profile.id);
+    expect(f.bridge.start).toHaveBeenLastCalledWith(expect.objectContaining({ protocol: 'codebuddy', models: modelIds }));
+    await f.service.switchProfile(ALL_API_PROFILE_ID);
+    expect(f.bridge.start).toHaveBeenLastCalledWith(expect.objectContaining({ routes: expect.arrayContaining([
+      expect.objectContaining({ slug: `${profile.id}/gateway-fast`, protocol: 'codebuddy', upstreamModel: 'gateway-fast' }),
+    ]) }));
+  });
+
+  it('tests a selected model through a custom gateway while retaining the configured catalogue', async () => {
+    const f = await fixture();
+    const profile = await createProfile(f, {
+      protocol: 'codebuddy', baseUrl: 'https://gateway.example/custom/v2/chat/completions/',
+      modelIds: ['private-fast', 'private-pro'], defaultModel: 'private-pro', apiKey: 'sk-private-codebuddy',
+    });
+    const fetchMock = vi.fn().mockImplementation(probeResponse);
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await f.service.testConnection({ profileId: profile.id });
+    expect(result).toMatchObject({ ok: true, modelsSource: 'configured', models: ['private-fast', 'private-pro'] });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://gateway.example/custom/v2/chat/completions', expect.objectContaining({
+      method: 'POST', headers: expect.objectContaining({ Authorization: 'Bearer sk-private-codebuddy' }),
+    }));
+    const sent = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(sent).toMatchObject({ model: 'private-pro', stream: true, max_tokens: 16 });
+    expect(JSON.stringify(result)).not.toContain('sk-private-codebuddy');
+  });
+
+  it('rejects an invalid key for the explicitly requested model', async () => {
+    const f = await fixture();
+    const fetchMock = vi.fn().mockResolvedValue(new Response('private error', { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await f.service.testConnection({ baseUrl: 'https://gateway.example/v2', protocol: 'codebuddy', apiKey: 'sk-bad-fixture', model: 'gateway-model' }))
+      .toMatchObject({ ok: false, error: 'API_KEY_REJECTED' });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('requires a manually configured gateway model before saving or testing', async () => {
+    const f = await fixture();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(createProfile(f, { protocol: 'codebuddy', modelIds: undefined, defaultModel: undefined }))
+      .rejects.toThrow('MODEL_DISCOVERY_UNAVAILABLE');
+    expect(await f.service.testConnection({ baseUrl: 'https://gateway.example/v2', protocol: 'codebuddy', apiKey: 'sk-fixture' }))
+      .toMatchObject({ ok: false, error: 'MODEL_DISCOVERY_UNAVAILABLE' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('ProfileService transactions', () => {
   it('preserves omitted context overrides on the same endpoint and resets them explicitly or when changing endpoints', async () => {
     const f = await fixture();

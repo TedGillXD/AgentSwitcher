@@ -87,10 +87,12 @@ function validateImageInputOverrides(input: unknown, modelIds: string[]): ApiPro
 export function validateProfile(input: SaveProfileInput, id: string): ApiProfileConfig {
   const validId = /^[a-z][a-z0-9_-]{0,63}$/;
   const modelId = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+  // A development build exposed this preset. Retain only its saved settings.
+  const preset = (input?.preset as string) === 'codebuddy' ? 'custom' : input?.preset;
   if (!input || typeof id !== 'string' || !validId.test(id) || ['chatgpt', 'external', ALL_API_PROFILE_ID].includes(id) ||
     typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 80 || /[\x00-\x1F]/.test(input.name) ||
-    !['deepseek', 'glm', 'kimi', 'custom'].includes(input.preset) ||
-    !['auto', 'responses', 'chat_completions'].includes(input.protocol) || typeof input.baseUrl !== 'string' ||
+    !['deepseek', 'glm', 'kimi', 'custom'].includes(preset) ||
+    !['auto', 'responses', 'chat_completions', 'codebuddy'].includes(input.protocol) || typeof input.baseUrl !== 'string' ||
     (input.apiKey !== undefined && (typeof input.apiKey !== 'string' || input.apiKey.length > 4096 || /[\r\n\x00]/.test(input.apiKey))) ||
     (input.clearApiKey !== undefined && typeof input.clearApiKey !== 'boolean')) throw new AppError('INVALID_PROFILE');
   const supplied = input.modelIds ?? (input.defaultModel ? [input.defaultModel] : []);
@@ -99,12 +101,12 @@ export function validateProfile(input: SaveProfileInput, id: string): ApiProfile
   const modelIds = [...new Set(supplied)];
   const defaultModel = input.defaultModel ?? modelIds[0]!;
   if (typeof defaultModel !== 'string' || !modelId.test(defaultModel) || !modelIds.includes(defaultModel)) throw new AppError('INVALID_PROFILE');
-  const modelContextSettings = validateModelContextSettings(input.modelContextSettings, input.preset, modelIds);
+  const modelContextSettings = validateModelContextSettings(input.modelContextSettings, preset, modelIds);
   const reasoningEfforts = validateReasoningEfforts(input.reasoningEfforts, modelIds);
   const imageInputOverrides = validateImageInputOverrides(input.imageInputOverrides, modelIds);
   return {
-    id, name: input.name.trim(), preset: input.preset, baseUrl: validateBaseUrl(input.baseUrl), protocol: input.protocol,
-    modelIds, defaultModel, ...(reasoningEfforts && input.preset !== 'deepseek' ? { reasoningEfforts } : {}),
+    id, name: input.name.trim(), preset, baseUrl: validateBaseUrl(input.baseUrl), protocol: input.protocol,
+    modelIds, defaultModel, ...(reasoningEfforts && preset !== 'deepseek' ? { reasoningEfforts } : {}),
     ...(imageInputOverrides ? { imageInputOverrides } : {}),
     ...(modelContextSettings ? { modelContextSettings } : {}),
   };
