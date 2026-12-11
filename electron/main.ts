@@ -1,8 +1,10 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, screen, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, safeStorage, screen, shell, Tray } from 'electron';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalBridge } from './bridge';
+import { CodeBuddyAuth } from './bridge/codebuddy-auth';
+import { CodeBuddySessionFile } from './codebuddy-sessions';
 import { CodexProcess } from './platform/codex-process';
 import { ProfileService } from './service';
 import { SecondaryInstanceManager } from './secondary-instance';
@@ -37,6 +39,20 @@ let usageStore: UsageStore | null = null;
 let updater: AppUpdater | null = null;
 let exiting = false;
 let quitRequest: Promise<void> | null = null;
+
+/** Renderer URL carrying the stored theme so the first frame paints in it. */
+function themedUrl(base: string): string {
+  const url = new URL(base);
+  url.searchParams.set('theme', store?.settings.theme ?? 'system');
+  return url.href;
+}
+
+/** Window fill before the renderer paints, matching the selected theme to avoid a flash. */
+function windowBackground(): string {
+  const theme = store?.settings.theme ?? 'system';
+  const dark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors);
+  return dark ? '#14151b' : '#f7f7fa';
+}
 let nativeDialog = false;
 let dialogOwner: BrowserWindow | null = null;
 let initialError: string | null = null;
@@ -99,13 +115,13 @@ async function showSettings(profileId?: string): Promise<void> {
     width, height, minWidth: Math.min(800, width), minHeight: Math.min(620, height),
     x: area.x + Math.round((area.width - width) / 2), y: area.y + Math.round((area.height - height) / 2),
     frame: false, show: false, resizable: true, fullscreenable: false,
-    backgroundColor: '#14151b', title: 'AgentSwitcher',
+    backgroundColor: windowBackground(), title: 'AgentSwitcher',
     icon: join(app.getAppPath(), 'resources/tray.png'),
     webPreferences: { preload: join(mainDirectory, '../preload/index.cjs'), contextIsolation: true, sandbox: true,
       nodeIntegration: false, webSecurity: true, spellcheck: false },
   });
   settingsWindow = target;
-  const url = new URL(rendererUrl);
+  const url = new URL(themedUrl(rendererUrl));
   url.searchParams.set('window', 'settings');
   if (profileId !== undefined) url.searchParams.set('profile', profileId);
   secureWindow(target, url.href);
@@ -255,10 +271,10 @@ function updateTray(state: AppState): void {
     { type: 'separator' },
     { label: 'ChatGPT', type: 'radio', checked: state.activeProfile === 'chatgpt', enabled: !service?.isBusy, click: () => runBackground(() => traySwitch('chatgpt')) },
     { label: allApiName, type: 'radio', checked: state.activeProfile === ALL_API_PROFILE_ID,
-      enabled: state.profiles.some(profile => profile.hasApiKey) && state.encryptionAvailable && !service?.isBusy,
+      enabled: state.profiles.some(profile => profile.hasApiKey || profile.codeBuddy?.loggedIn) && state.encryptionAvailable && !service?.isBusy,
       click: () => runBackground(() => traySwitch(ALL_API_PROFILE_ID)) },
     ...state.profiles.map(profile => ({ label: profile.name.replace(/&/g, '&&'), type: 'radio' as const,
-      checked: state.activeProfile === profile.id, enabled: profile.hasApiKey && state.encryptionAvailable && !service?.isBusy,
+      checked: state.activeProfile === profile.id, enabled: (profile.hasApiKey || Boolean(profile.codeBuddy?.loggedIn)) && state.encryptionAvailable && !service?.isBusy,
       click: () => runBackground(() => traySwitch(profile.id)) })),
     { type: 'separator' },
     { label: text('设置…', 'Settings…'), click: () => showPanel('settings') },
@@ -325,7 +341,12 @@ function registerIpc(): void {
     if (!usageStore) throw new AppError('USAGE_STATS_READ_FAILED');
     return usageStore.getStats();
   });
-  handle('switcher:save', (input) => ready().saveSettings(input));
+  handle('switcher:save', async (input) => {
+    const state = await ready().saveSettings(input);
+    // Keep window fills in sync so resizing never flashes the other theme.
+    for (const target of [window, settingsWindow]) if (target && !target.isDestroyed()) target.setBackgroundColor(windowBackground());
+    return state;
+  });
   handle('switcher:save-profile', (input) => ready().saveProfile(input));
   handle('switcher:delete-profile', (id) => ready().deleteProfile(id));
   handle('switcher:open-settings', (id) => showSettings(id));
@@ -335,6 +356,20 @@ function registerIpc(): void {
   handle('switcher:start-secondary', (profile) => ready().startSecondaryInstance(profile));
   handle('switcher:stop-secondary', () => ready().stopSecondaryInstance());
   handle('switcher:test', (input) => ready().testConnection(input));
+  handle('switcher:codebuddy-status', (baseUrl) => ready().codeBuddyStatus(baseUrl));
+  handle('switcher:codebuddy-login', async (baseUrl) => {
+    const result = await ready().codeBuddyStartLogin(baseUrl);
+    return result;
+  });
+  handle('switcher:codebuddy-login-poll', async (state) => {
+    const result = await ready().codeBuddyLoginPoll(state);
+    if (result.status === 'ok') void publishState();
+    return result;
+  });
+  handle('switcher:codebuddy-logout', async (baseUrl) => {
+    await ready().codeBuddyLogout(baseUrl);
+    void publishState();
+  });
   handle('switcher:choose-app', async () => {
     if (updater?.isInstalling) throw new AppError('APP_UPDATING');
     if (nativeDialog) throw new AppError('DIALOG_IN_PROGRESS');
@@ -402,10 +437,14 @@ if (hasLock) app.whenReady().then(async () => {
   usageStore = new UsageStore(join(app.getPath('userData'), 'usage.json'));
   await usageStore.load().catch((error) => console.error(`AgentSwitcher usage: ${errorCode(error)}`));
   const processes = new CodexProcess();
+  const sessions = new CodeBuddySessionFile(join(app.getPath('userData'), 'codebuddy-sessions.bin'), codec);
+  await sessions.load().catch((error) => console.error(`AgentSwitcher sessions: ${errorCode(error)}`));
+  const codeBuddy = new CodeBuddyAuth(sessions);
   secondary = new SecondaryInstanceManager({ store, processes, directory: join(app.getPath('userData'), 'instances'),
-    onUsage: (sample) => usageStore?.record(sample) });
+    onUsage: (sample) => usageStore?.record(sample), codeBuddy });
   service = new ProfileService({
-    store, bridge, processes, secondary, version: app.isPackaged ? app.getVersion() : packageVersion,
+    store, bridge, processes, secondary, codeBuddy, version: app.isPackaged ? app.getVersion() : packageVersion,
+    openExternal: async (url) => { await shell.openExternal(url, { activate: true }); },
     onChange: (state) => {
       broadcastState(state);
       updateTray(state);
@@ -423,7 +462,7 @@ if (hasLock) app.whenReady().then(async () => {
   window = new BrowserWindow({
     width: 460, height: 740, minWidth: 340, minHeight: 400, frame: false,
     show: false, resizable: false, maximizable: false, fullscreenable: false,
-    skipTaskbar: true, alwaysOnTop: true, backgroundColor: '#14151b',
+    skipTaskbar: true, alwaysOnTop: true, backgroundColor: windowBackground(),
     icon: join(app.getAppPath(), 'resources/tray.png'),
     webPreferences: {
       preload: join(mainDirectory, '../preload/index.cjs'), contextIsolation: true, sandbox: true,
@@ -432,7 +471,8 @@ if (hasLock) app.whenReady().then(async () => {
   });
   registerIpc();
   window.on('close', (event) => { if (!exiting) { event.preventDefault(); window?.hide(); } });
-  secureWindow(window, rendererUrl);
+  const panelUrl = themedUrl(rendererUrl);
+  secureWindow(window, panelUrl);
   const openedAtLogin = process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin;
   window.once('ready-to-show', () => { if (!process.argv.includes('--hidden') && !openedAtLogin) showPanel(); });
   const trayImage = nativeImage.createFromPath(join(app.getAppPath(), 'resources', process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png'));
@@ -452,7 +492,7 @@ if (hasLock) app.whenReady().then(async () => {
   screen.on('display-removed', (_event, display) => {
     if (window?.isVisible() && display.id === panelDisplayId) positionPanel({ point: screen.getCursorScreenPoint() });
   });
-  await window.loadURL(rendererUrl);
+  await window.loadURL(panelUrl);
   await publishState();
   await completePendingUpdate({
     platform: process.platform, executablePath: process.execPath,

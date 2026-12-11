@@ -142,10 +142,13 @@ const glm: ApiProfileConfig = {
 describe('generic API profile configuration', () => {
   it('restores a literal TOML model selection without reusing the previous bridge endpoint', () => {
     const profile = { ...glm, modelIds: ['glm-fixture', 'glm-pro'] };
-    const selected = snapshotModelSelection("\uFEFFmodel = 'glm-pro'\nmodel_reasoning_effort = 'max'\n", home);
+    const selected = snapshotModelSelection("\uFEFFmodel = 'glm-pro'\nmodel_reasoning_effort = 'high'\n", home);
     const data = parse(apiConfig('', home, 23456, token, profile, selected));
     expect(data.model).toBe('glm-pro');
-    expect(data.model_reasoning_effort).toBe('max');
+    expect(data.model_reasoning_effort).toBe('high');
+    // A remembered level the model no longer offers falls back to the default level.
+    const unsupported = snapshotModelSelection("model = 'glm-pro'\nmodel_reasoning_effort = 'max'\n", home);
+    expect(parse(apiConfig('', home, 23456, token, profile, unsupported)).model_reasoning_effort).toBe('medium');
     expect(managedEndpoint(apiConfig('', home, 34567, 'fresh-local-token', profile, selected))).toEqual({
       port: 34567, token: 'fresh-local-token', model: 'glm-pro',
     });
@@ -169,7 +172,10 @@ describe('generic API profile configuration', () => {
     expect(data.model).toBe('glm-fixture');
     expect(data.model_provider).toBe('agent_switcher_glm-work');
     expect(data.model_catalog_json).toBe(catalogFile(home, 'glm-work'));
-    expect(data.model_reasoning_effort).toBeUndefined();
+    // Unconfigured models offer the standard levels and default to medium.
+    expect(data.model_reasoning_effort).toBe('medium');
+    const noReasoning = parse(apiConfig(source, home, 23456, token, { ...glm, reasoningEfforts: { 'glm-fixture': [] } }));
+    expect(noReasoning.model_reasoning_effort).toBeUndefined();
     expect(data.approval_policy).toBe('on-request');
     expect(data.mcp_servers).toEqual({ fixture: { command: 'fixture' } });
     expect(written).toContain('# keep');

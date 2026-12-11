@@ -1,6 +1,6 @@
 import { normalizeProviderBaseUrl } from '../../shared/provider-url';
 import { AppError } from '../errors';
-import { codeBuddyHeaders } from './codebuddy';
+import { codeBuddyHeaders, ensureSystemMessage } from './codebuddy';
 import { parseSseFrame, SSE_FRAME_BREAK, SSE_LINE_BREAK } from './sse';
 
 const MAX_PROBE_BYTES = 256 * 1024;
@@ -20,14 +20,16 @@ export async function probeCodeBuddy(base: string, key: string, model: string): 
   const signal = AbortSignal.timeout(10_000);
   try {
     if (!key || key.length > 4096 || /[\r\n\x00]/.test(key) || !model.trim()) failed();
+    const messages = ensureSystemMessage([{ role: 'user', content: 'ping' }], model);
     response = await fetch(normalizeProviderBaseUrl(base) + '/chat/completions', {
       method: 'POST',
       headers: { ...codeBuddyHeaders(), Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], stream: true, max_tokens: 16 }),
+      body: JSON.stringify({ model, messages, stream: true, max_tokens: 16 }),
       redirect: 'error',
       signal,
     });
     if (response.status === 401 || response.status === 403) throw new AppError('API_KEY_REJECTED');
+    if (response.status === 400) throw new AppError('MODEL_REQUEST_REJECTED');
     if (!response.ok || !response.body ||
         !/^text\/event-stream(?:\s*;|\s*$)/i.test(response.headers.get('content-type') ?? '')) failed();
 
@@ -41,13 +43,16 @@ export async function probeCodeBuddy(base: string, key: string, model: string): 
     let total = 0;
     let content = false;
     let terminal = false;
+    let truncated = false;
     const frame = (raw: string): boolean => {
       if (Buffer.byteLength(raw) > MAX_PROBE_FRAME_BYTES) failed();
       const data = raw.split(SSE_LINE_BREAK).filter(line => line.startsWith('data:') || line === 'data')
         .map(line => line.slice(5).replace(/^ /, '')).join('\n');
       if (!data && !raw.split(SSE_LINE_BREAK).some(line => line.startsWith('data:') || line === 'data')) return false;
       if (data.trim() === '[DONE]') {
-        if (!content || !terminal) failed();
+        // A 16-token budget can be spent entirely on hidden reasoning and end
+        // with `length` and no visible text; that still proves the model answered.
+        if (!terminal || (!content && !truncated)) failed();
         return true;
       }
       const parsed = parseSseFrame(raw);
@@ -69,10 +74,14 @@ export async function probeCodeBuddy(base: string, key: string, model: string): 
         if (text !== undefined && text !== null && typeof text !== 'string') failed();
         if (typeof text === 'string' && text.trim()) content = true;
       }
-      if (delta.tool_calls !== undefined) failed();
-      if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+      // Some upstream models send `tool_calls: []` on every chunk; only a real call is unexpected.
+      if (delta.tool_calls !== undefined && delta.tool_calls !== null &&
+          !(Array.isArray(delta.tool_calls) && delta.tool_calls.length === 0)) failed();
+      // Some upstreams send `finish_reason: ""` on intermediate chunks.
+      if (choice.finish_reason !== undefined && choice.finish_reason !== null && choice.finish_reason !== '') {
         if (choice.finish_reason !== 'stop' && choice.finish_reason !== 'length') failed();
         terminal = true;
+        truncated = choice.finish_reason === 'length';
       }
       return false;
     };
@@ -93,7 +102,7 @@ export async function probeCodeBuddy(base: string, key: string, model: string): 
       if (Buffer.byteLength(pending) > MAX_PROBE_FRAME_BYTES) failed();
     }
   } catch (error) {
-    if (error instanceof AppError && error.code === 'API_KEY_REJECTED') throw error;
+    if (error instanceof AppError && (error.code === 'API_KEY_REJECTED' || error.code === 'MODEL_REQUEST_REJECTED')) throw error;
     throw new AppError('CONNECTION_FAILED');
   } finally {
     if (onAbort) signal.removeEventListener('abort', onAbort);

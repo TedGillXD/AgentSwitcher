@@ -131,7 +131,24 @@ function prepareMessages(history: unknown, model: string): JsonObject[] {
   return result;
 }
 
-/** Project the generic bridge request onto the CodeBuddy Chat Completions contract. */
+/** Neutral system prompt for gateway models that reject a conversation without one. */
+export const CODEBUDDY_DEFAULT_SYSTEM = 'You are a helpful assistant.';
+
+/**
+ * The gateway answers Claude requests that contain no system message with
+ * HTTP 400 `invalid_parameter_value`; the same request with any system
+ * message succeeds. Other vendors accept either shape.
+ */
+export function ensureSystemMessage(messages: JsonObject[], model: string): JsonObject[] {
+  if (!model.startsWith('claude-') || messages.some((message) => message.role === 'system')) return messages;
+  return [{ role: 'system', content: CODEBUDDY_DEFAULT_SYSTEM }, ...messages];
+}
+
+/**
+ * Project the generic bridge request onto the CodeBuddy Chat Completions contract.
+ * Codex's `ultra` level has no gateway equivalent (HTTP 400); the gateway's
+ * deepest level is `max`, so `ultra` is sent as `max`.
+ */
 export function prepareCodeBuddyRequest(chat: ChatRequest): ChatRequest {
   const source = chat.body;
   const model = String(source.model);
@@ -142,8 +159,9 @@ export function prepareCodeBuddyRequest(chat: ChatRequest): ChatRequest {
   });
   const body: JsonObject = {
     ...source,
-    messages: prepareMessages(source.messages, model),
+    messages: ensureSystemMessage(prepareMessages(source.messages, model), model),
     ...(tools.length ? { tools } : {}),
+    ...(source.reasoning_effort === 'ultra' ? { reasoning_effort: 'max' } : {}),
   };
   return { ...chat, body };
 }
@@ -181,10 +199,17 @@ export function normalizeCodeBuddyResponseChunk(value: unknown): unknown {
   const source = value.usage;
   const result: JsonObject = { ...value };
   if (Array.isArray(result.choices)) result.choices = result.choices.map((choice: unknown) => {
-    if (object(choice) && !object(choice.message) && typeof choice.finish_reason === 'string' && (choice.delta === null || choice.delta === undefined)) {
-      return { ...choice, delta: {} };
+    if (!object(choice)) return choice;
+    // Intermediate chunks may carry `finish_reason: ""` and `tool_calls: []`.
+    let next: JsonObject = choice.finish_reason === '' ? { ...choice, finish_reason: null } : choice;
+    if (object(next.delta) && Array.isArray(next.delta.tool_calls) && next.delta.tool_calls.length === 0) {
+      const { tool_calls: _empty, ...delta } = next.delta;
+      next = { ...next, delta };
     }
-    return choice;
+    if (!object(next.message) && typeof next.finish_reason === 'string' && (next.delta === null || next.delta === undefined)) {
+      return { ...next, delta: {} };
+    }
+    return next;
   });
   if (!object(source)) return result;
 

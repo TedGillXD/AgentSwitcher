@@ -1,6 +1,7 @@
 import type { ReasoningEffort } from './models';
 
 export type Language = 'zh-CN' | 'en';
+export type Theme = 'system' | 'light' | 'dark';
 export type ProfileId = string;
 export type View = 'profiles' | 'settings';
 export type ApiProtocol = 'auto' | 'responses' | 'chat_completions' | 'codebuddy';
@@ -29,7 +30,39 @@ export interface ApiProfileConfig {
   modelContextSettings?: Record<string, ModelContextSettings>;
 }
 
-export interface ApiProfile extends ApiProfileConfig { hasApiKey: boolean }
+export interface CodeBuddyAccountInfo {
+  uid?: string;
+  nickname?: string;
+  enterpriseId?: string;
+  enterpriseUserName?: string;
+  departmentFullName?: string;
+  email?: string;
+}
+
+/** Encrypted on disk; never sent to the renderer. */
+export interface CodeBuddySessionData {
+  accessToken: string;
+  refreshToken: string;
+  accessExpiresAt: number;
+  refreshExpiresAt: number;
+  domain?: string;
+  account: CodeBuddyAccountInfo;
+}
+
+export interface CodeBuddyAuthStatus {
+  loggedIn: boolean;
+  name?: string;
+  department?: string;
+  expiresAt?: number;
+}
+
+export interface CodeBuddyLoginPoll {
+  status: 'pending' | 'ok' | 'error';
+  account?: CodeBuddyAccountInfo;
+  error?: string;
+}
+
+export interface ApiProfile extends ApiProfileConfig { hasApiKey: boolean; codeBuddy?: CodeBuddyAuthStatus }
 
 export interface SaveProfileInput {
   id?: string;
@@ -59,6 +92,8 @@ export interface ConnectionInput {
 
 export interface Settings {
   language: Language;
+  /** Interface appearance; `system` follows the OS light/dark setting. */
+  theme: Theme;
   codexHome: string;
   codexAppPath: string;
   deepseekBaseUrl: string;
@@ -112,6 +147,8 @@ export interface ConnectionResult {
   error?: string;
   models?: string[];
   modelsSource?: 'configured';
+  /** Provider-declared limits and capabilities for discovered models. */
+  modelDetails?: Record<string, { contextWindow?: number; supportsImages?: boolean }>;
 }
 
 export interface ApiUsageSample {
@@ -170,6 +207,10 @@ export interface AgentSwitcherApi {
   startSecondaryInstance(profile: ProfileId): Promise<AppState>;
   stopSecondaryInstance(): Promise<AppState>;
   testConnection(input?: ConnectionInput): Promise<ConnectionResult>;
+  codeBuddyStatus(baseUrl: string): Promise<CodeBuddyAuthStatus>;
+  codeBuddyLogin(baseUrl: string): Promise<{ state: string }>;
+  codeBuddyLoginPoll(state: string): Promise<CodeBuddyLoginPoll>;
+  codeBuddyLogout(baseUrl: string): Promise<void>;
   chooseCodexApp(): Promise<string | null>;
   chooseCodexHome(): Promise<string | null>;
   openConfigFolder(): Promise<void>;

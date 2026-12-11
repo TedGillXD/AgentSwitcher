@@ -72,8 +72,17 @@ describe('generic API profile model catalog', () => {
     ] })).models;
     expect(result).toMatchObject([
       { slug: 'gateway/manual-model', input_modalities: ['text', 'image'], supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }], context_window: 300000, auto_compact_token_limit: 250000 },
-      { slug: 'other/manual-model', input_modalities: ['text'], supported_reasoning_levels: [], context_window: 131072, auto_compact_token_limit: null },
+      // Unconfigured models default to images on and the standard reasoning levels.
+      { slug: 'other/manual-model', input_modalities: ['text', 'image'], supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'ultra' }], context_window: 131072, auto_compact_token_limit: null },
     ]);
+  });
+
+  it('turns reasoning controls off for a model with an explicitly empty level list', () => {
+    const models = JSON.parse(profileModelCatalog({
+      id: 'custom', name: 'Custom', preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',
+      modelIds: ['plain'], defaultModel: 'plain', reasoningEfforts: { plain: [] },
+    })).models;
+    expect(models[0]).toMatchObject({ default_reasoning_level: null, supported_reasoning_levels: [] });
   });
 
   it('publishes explicitly configured image input without claiming original-detail or changing context limits', () => {
@@ -101,8 +110,9 @@ describe('generic API profile model catalog', () => {
   });
 
   it('ignores inherited image overrides and respects an own constructor model setting', () => {
-    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: {} }, 'constructor')).toBe(false);
-    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: { constructor: true } }, 'constructor')).toBe(true);
+    // Inherited properties never count as an override; the default (on) applies.
+    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: Object.create({ constructor: false }) }, 'constructor')).toBe(true);
+    expect(modelAcceptsImages({ preset: 'custom', imageInputOverrides: { constructor: false } }, 'constructor')).toBe(false);
     expect(modelAcceptsImages({ preset: 'deepseek', imageInputOverrides: Object.create({ 'deepseek-flash': false }) }, 'deepseek-flash')).toBe(true);
   });
 
@@ -129,10 +139,10 @@ describe('generic API profile model catalog', () => {
       modelIds: ['kimi-small', 'kimi-main', 'kimi-small'], defaultModel: 'kimi-main',
     })).models;
     expect(models.map((model: CatalogModel) => model.slug)).toEqual(['kimi-main', 'kimi-small']);
-    expect(models[0]).toMatchObject({ priority: 1, context_window: 131072, input_modalities: ['text'], description: 'Kimi via AgentSwitcher' });
+    expect(models[0]).toMatchObject({ priority: 1, context_window: 131072, input_modalities: ['text', 'image'], description: 'Kimi via AgentSwitcher' });
     expect(models.every((model: CatalogModel) => !model.slug.startsWith('deepseek'))).toBe(true);
-    expect(models[0].default_reasoning_level).toBeNull();
-    expect(models[0].supported_reasoning_levels).toEqual([]);
+    expect(models[0].default_reasoning_level).toBe('medium');
+    expect(models[0].supported_reasoning_levels.map((level: { effort: string }) => level.effort)).toEqual(['low', 'medium', 'high', 'xhigh', 'ultra']);
     expect(models[0].supports_reasoning_summaries).toBe(false);
   });
 
@@ -141,7 +151,8 @@ describe('generic API profile model catalog', () => {
       id: 'custom', name: 'Custom', preset: 'custom', baseUrl: 'https://custom.example/v1', protocol: 'auto',
       modelIds: ['deepseek-flash'], defaultModel: 'deepseek-flash',
     })).models;
-    expect(models[0]).toMatchObject({ input_modalities: ['text'], supports_image_detail_original: false, context_window: 131072 });
+    // Generic defaults apply, not the built-in DeepSeek original-detail flag or 1M window.
+    expect(models[0]).toMatchObject({ input_modalities: ['text', 'image'], supports_image_detail_original: false, context_window: 131072 });
   });
 });
 

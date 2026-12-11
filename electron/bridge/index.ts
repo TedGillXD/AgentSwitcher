@@ -25,8 +25,30 @@ interface BridgeListenerOptions {
   maxRequestBytes?: number;
 }
 
+export interface ProviderCredential {
+  token: string;
+}
+
+/** Resolves a short-lived credential (for example a gateway sign-in access token). */
+export interface ProviderCredentials {
+  get(): Promise<ProviderCredential>;
+  /** Called with the token the provider rejected; the next `get` must not return it. */
+  invalidate(token?: string): void;
+}
+
+/** Error codes a credential provider throws when the user must act, not wait. */
+const SIGN_IN_REQUIRED = new Set(['CODEBUDDY_AUTH_REQUIRED', 'CODEBUDDY_AUTH_EXPIRED', 'CODEBUDDY_AUTH_REJECTED']);
+
+function credentialFailure(error: unknown): RequestError {
+  const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+  return SIGN_IN_REQUIRED.has(code)
+    ? new RequestError(401, 'The provider sign-in expired. Sign in again from AgentSwitcher, or update the API key.')
+    : new RequestError(503, 'The provider sign-in service is temporarily unreachable. Try again shortly.');
+}
+
 export interface SingleBridgeOptions extends BridgeListenerOptions {
-  apiKey: string;
+  apiKey?: string;
+  credentials?: ProviderCredentials;
   baseUrl: string;
   /** Auto falls back only when the Responses route is explicitly unsupported. */
   protocol?: ApiProtocol;
@@ -41,7 +63,8 @@ export interface BridgeModelRoute {
   slug: string;
   upstreamModel: string;
   baseUrl: string;
-  apiKey: string;
+  apiKey?: string;
+  credentials?: ProviderCredentials;
   protocol: ApiProtocol;
   profileId?: string;
 }
@@ -59,7 +82,8 @@ export type BridgeOptions = SingleBridgeOptions | (BridgeListenerOptions & {
 
 interface Upstream {
   base: URL;
-  apiKey: string;
+  apiKey?: string;
+  credentials?: ProviderCredentials;
   protocol?: ApiProtocol;
 }
 
@@ -75,15 +99,19 @@ interface ModelRoutes {
   unsupportedModel: string;
 }
 
-function bindUpstream(baseUrl: string, apiKey: string, protocol?: ApiProtocol): Upstream {
+function bindUpstream(baseUrl: string, apiKey: string | undefined, protocol?: ApiProtocol, credentials?: ProviderCredentials): Upstream {
   const base = new URL(normalizeProviderBaseUrl(baseUrl));
-  if (typeof apiKey !== 'string' || !apiKey || /[\r\n\x00]/.test(apiKey)) {
+  if (credentials === undefined) {
+    if (typeof apiKey !== 'string' || !apiKey || /[\r\n\x00]/.test(apiKey)) {
+      throw new Error('The local proxy credentials or model are invalid.');
+    }
+  } else if (typeof credentials.get !== 'function' || typeof credentials.invalidate !== 'function') {
     throw new Error('The local proxy credentials or model are invalid.');
   }
   if (protocol !== undefined && !['responses', 'chat_completions', 'auto', 'codebuddy'].includes(protocol)) {
     throw new Error('The local proxy protocol or model list is invalid.');
   }
-  return { base, apiKey, protocol };
+  return { base, ...(apiKey ? { apiKey } : {}), ...(credentials ? { credentials } : {}), protocol };
 }
 
 function bindModelRoutes(options: BridgeOptions): ModelRoutes {
@@ -100,9 +128,9 @@ function bindModelRoutes(options: BridgeOptions): ModelRoutes {
         typeof route.upstreamModel !== 'string' || !route.upstreamModel.trim() || route.protocol === undefined) {
         throw new Error('The local proxy model routes are invalid.');
       }
-      const upstream = bindUpstream(route.baseUrl, route.apiKey, route.protocol);
+      const upstream = bindUpstream(route.baseUrl, route.apiKey, route.protocol, route.credentials);
       const responseKey = createHmac('sha256', continuationKey)
-        .update(JSON.stringify([route.slug, upstream.base.href, upstream.apiKey, route.upstreamModel, upstream.protocol]))
+        .update(JSON.stringify([route.slug, upstream.base.href, upstream.apiKey ?? 'credentials', route.upstreamModel, upstream.protocol]))
         .digest();
       bySlug.set(route.slug, { ...upstream, upstreamModel: route.upstreamModel, responseKey, profileId: route.profileId });
     }
@@ -115,7 +143,7 @@ function bindModelRoutes(options: BridgeOptions): ModelRoutes {
     models.some((slug) => typeof slug !== 'string' || !slug.trim()))) {
     throw new Error('The local proxy protocol or model list is invalid.');
   }
-  const upstream = bindUpstream(options.baseUrl, options.apiKey, options.protocol);
+  const upstream = bindUpstream(options.baseUrl, options.apiKey, options.protocol, options.credentials);
   for (const slug of models ?? availableDeepseekModels(model)) {
     bySlug.set(slug, { ...upstream, upstreamModel: slug, profileId: options.usageProfileId });
   }
@@ -327,7 +355,14 @@ export class LocalBridge {
       if (typeof slug !== 'string') throw new RequestError(400, routes.unsupportedModel);
       const provider = routes.bySlug.get(slug);
       if (!provider) throw new RequestError(400, routes.unsupportedModel);
-      const { base, apiKey, protocol, upstreamModel, responseKey, profileId } = provider;
+      const { base, apiKey, protocol, upstreamModel, responseKey, profileId, credentials } = provider;
+      const resolveToken = async (): Promise<string> => credentials ? (await credentials.get()).token : apiKey!;
+      let token: string;
+      try {
+        token = await resolveToken();
+      } catch (error) {
+        throw credentialFailure(error);
+      }
       if (input) input = prepareCollaborationInput(input);
       const cleanHy4Output = input !== undefined && usesHy4ToolMarkup(upstreamModel);
       const adaptNativeResponse = input !== undefined && (responseKey !== undefined || cleanHy4Output || hasCollaborationMessageTools(input));
@@ -340,15 +375,16 @@ export class LocalBridge {
         toChatRequest(responseKey ? prepareRoutedInput(payload) : payload, upstreamModel, slug);
       const signal = controller.signal;
       const sessionId = input?.prompt_cache_key ?? request.headers.session_id ?? request.headers['x-conversation-id'];
+      const conversationSeed = apiKey ?? profileId ?? base.href;
       const conversationId = typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 1024
-        ? createHmac('sha256', apiKey).update(sessionId).digest('hex') : undefined;
+        ? createHmac('sha256', conversationSeed).update(sessionId).digest('hex') : undefined;
       const send = async (route: string, payload: string | undefined): Promise<Response> => {
         const target = new URL(base);
         target.pathname = `${target.pathname.replace(/\/$/, '')}/${route}`;
         return fetch(target, {
           method: request.method,
           headers: {
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: `Bearer ${token}`,
             ...(protocol === 'codebuddy' ? codeBuddyHeaders(conversationId) : {
               Accept: 'application/json, text/event-stream',
               ...(payload ? { 'Content-Type': 'application/json' } : {}),
@@ -364,6 +400,19 @@ export class LocalBridge {
       if (protocol === 'codebuddy' && chat) chat = prepareCodeBuddyRequest(chat);
       const payload = chat?.body ?? (input && { ...(responseKey ? prepareRoutedInput(input, responseKey) : input), model: upstreamModel });
       let upstream = await send(models ? 'models' : chat ? 'chat/completions' : 'responses', payload && JSON.stringify(payload));
+      // A short-lived sign-in token can expire mid-session. Refresh it once and
+      // replay the request; never replay a payload the provider already charged.
+      if ((upstream.status === 401 || upstream.status === 403) && credentials !== undefined) {
+        const rejected = token;
+        await upstream.body?.cancel();
+        credentials.invalidate(rejected);
+        let refreshed: string;
+        try { refreshed = await resolveToken(); } catch (error) { throw credentialFailure(error); }
+        if (refreshed !== rejected) {
+          token = refreshed;
+          upstream = await send(models ? 'models' : chat ? 'chat/completions' : 'responses', payload && JSON.stringify(payload));
+        }
+      }
       // A transport failure, authentication error, rate limit, or server error
       // may follow a charged inference. Never retry those against another API.
       if (protocol === 'auto' && [404, 405, 501].includes(upstream.status) && input) {
@@ -375,7 +424,9 @@ export class LocalBridge {
         const retryAfter = upstream.status === 429 ? providerRetryAfter(upstream) : undefined;
         await upstream.body?.cancel();
         const message = upstream.status === 401 || upstream.status === 403
-          ? 'The provider rejected the API key. Check the saved key and its permissions.'
+          ? credentials !== undefined
+            ? 'The provider rejected the sign-in. Sign in again from AgentSwitcher, or update the API key.'
+            : 'The provider rejected the API key. Check the saved key and its permissions.'
           : upstream.status === 429
             ? 'The provider rate limit was reached. Try again later.'
             : `The provider returned HTTP ${upstream.status}.`;

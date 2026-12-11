@@ -1,6 +1,6 @@
 {
   "name": "agent-switcher",
-  "version": "0.3.6",
+  "version": "0.4.0",
   "description": "A local-first Codex profile switcher for Windows and macOS",
   "author": "AgentSwitcher contributors",
   "license": "MIT",
@@ -18,7 +18,8 @@
   "scripts": {
     "dev": "electron-vite dev",
     "dev:ui": "vite --host 127.0.0.1 --config vite.preview.config.ts",
-    "build": "pnpm typecheck && electron-vite build",
+    "theme": "node scripts/generate-light-theme.mjs",
+    "build": "pnpm theme && pnpm typecheck && electron-vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

@@ -373,6 +373,36 @@ describe('generic provider Chat Completions bridge', () => {
     expect(calls).toBe(0);
   });
 
+  it('inlines attached text files and forwards attached images for chat providers', async () => {
+    let received: { messages?: { role: string; content: unknown }[] } = {};
+    const baseUrl = await upstream(async (request, response) => {
+      received = await read(request) as typeof received;
+      reply(response);
+    });
+    const text = Buffer.from('line one\nline two').toString('base64');
+    const response = await post(await proxy(baseUrl), { input: [{ role: 'user', content: [
+      { type: 'input_text', text: 'Read these' },
+      { type: 'input_file', filename: 'notes.md', file_data: `data:text/markdown;base64,${text}` },
+      { type: 'input_file', filename: 'shot.png', file_data: 'data:image/png;base64,AAAA' },
+    ] }] });
+    expect(response.status).toBe(200);
+    expect(received.messages?.at(-1)?.content).toEqual([
+      { type: 'text', text: 'Read these' },
+      { type: 'text', text: '<file name="notes.md">\nline one\nline two\n</file>' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    ]);
+  });
+
+  it('rejects binary attachments that cannot be represented as text', async () => {
+    let calls = 0;
+    const baseUrl = await upstream((_request, response) => { calls++; reply(response); });
+    const response = await post(await proxy(baseUrl), { input: [{ role: 'user', content: [
+      { type: 'input_file', filename: 'report.pdf', file_data: 'data:application/pdf;base64,JVBERi0=' },
+    ] }] });
+    expect(response.status).toBe(400);
+    expect(calls).toBe(0);
+  });
+
   it('rejects provider tool calls that were not declared and never exposes a provider error body', async () => {
     const baseUrl = await upstream((_request, response) => reply(response, { content: null, tool_calls: [{ id: 'bad', type: 'function', function: { name: apiKey, arguments: '{}' } }] }, 'tool_calls'));
     const response = await post(await proxy(baseUrl), { input: 'hello' });

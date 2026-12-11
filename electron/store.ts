@@ -69,7 +69,8 @@ function validateReasoningEfforts(input: unknown, modelIds: string[]): ApiProfil
   for (const [model, efforts] of entries) {
     if (!models.has(model) || !Array.isArray(efforts) || efforts.length > REASONING_EFFORTS.length ||
         efforts.some((effort) => !REASONING_EFFORTS.includes(effort))) throw new AppError('INVALID_PROFILE');
-    if (efforts.length) supported.push([model, REASONING_EFFORTS.filter((effort) => efforts.includes(effort))]);
+    // An empty list is kept: it means "no reasoning controls", unlike an absent entry (standard levels).
+    supported.push([model, REASONING_EFFORTS.filter((effort) => efforts.includes(effort))]);
   }
   return supported.length ? Object.fromEntries(supported) : undefined;
 }
@@ -144,7 +145,7 @@ function validateProfiles(profiles: ApiProfileConfig[]): ApiProfileConfig[] {
 
 export function defaultSettings(env = process.env, home = homedir()): Settings {
   return {
-    language: 'zh-CN', codexHome: env.CODEX_HOME || join(home, '.codex'),
+    language: 'zh-CN', theme: 'system', codexHome: env.CODEX_HOME || join(home, '.codex'),
     codexAppPath: '', deepseekBaseUrl: 'https://api.deepseek.com',
     deepseekModel: 'deepseek-flash', launchAtLogin: false, hideOnBlur: false,
   };
@@ -155,7 +156,9 @@ export function validateBaseUrl(input: string): string {
 }
 
 export function validateSettings(input: SaveSettingsInput): Settings {
-  if (!input || !['zh-CN', 'en'].includes(input.language) ||
+  // Files written before the theme setting existed keep following the system.
+  const theme = input?.theme ?? 'system';
+  if (!input || !['zh-CN', 'en'].includes(input.language) || !['system', 'light', 'dark'].includes(theme) ||
       typeof input.codexHome !== 'string' || !isAbsolute(input.codexHome) || /[\x00-\x1F]/.test(input.codexHome) ||
       typeof input.codexAppPath !== 'string' || /[\x00-\x1F]/.test(input.codexAppPath) || (input.codexAppPath !== '' && !isAbsolute(input.codexAppPath)) ||
       typeof input.deepseekBaseUrl !== 'string' ||
@@ -166,7 +169,7 @@ export function validateSettings(input: SaveSettingsInput): Settings {
     throw new AppError('INVALID_SETTINGS');
   }
   return {
-    language: input.language, codexHome: input.codexHome.trim(), codexAppPath: input.codexAppPath.trim(),
+    language: input.language, theme, codexHome: input.codexHome.trim(), codexAppPath: input.codexAppPath.trim(),
     deepseekBaseUrl: validateBaseUrl(input.deepseekBaseUrl), deepseekModel: input.deepseekModel,
     // Kept for compatibility with existing files; panels now stay open until explicitly hidden.
     launchAtLogin: input.launchAtLogin, hideOnBlur: false,

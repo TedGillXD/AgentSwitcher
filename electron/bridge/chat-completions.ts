@@ -33,6 +33,29 @@ function string(value: unknown, label: string): string {
   return value;
 }
 
+const TEXT_FILE_TYPES = /^(?:text\/|application\/(?:json|xml|javascript|typescript|x-yaml|yaml|toml|x-sh|sql|csv|x-ndjson))/i;
+const MAX_INLINE_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Chat Completions has no file part. Inline attached text files and pass
+ * images through; other binaries need a native Responses connection.
+ */
+function fileContent(part: Record<string, unknown>): { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } } {
+  const data = typeof part.file_data === 'string' ? part.file_data : undefined;
+  const name = typeof part.filename === 'string' && part.filename ? part.filename : 'attachment';
+  const match = data?.match(/^data:([^;,]+)?(;base64)?,(.*)$/s);
+  if (!match) invalid('This attachment must be sent inline; file references require a native Responses connection.');
+  const mime = match[1] ?? 'text/plain';
+  if (/^image\//i.test(mime)) return { type: 'image_url', image_url: { url: data! } };
+  if (!TEXT_FILE_TYPES.test(mime) && !/\.(?:txt|md|markdown|json|ya?ml|toml|ini|cfg|conf|csv|tsv|log|xml|html?|css|[cm]?[jt]sx?|py|rb|go|rs|java|kt|cs|c|cc|cpp|h|hpp|lua|sh|ps1|bat|sql|diff|patch)$/i.test(name)) {
+    invalid('Only text and image attachments can be sent through this connection.');
+  }
+  const bytes = match[2] ? Buffer.from(match[3]!, 'base64') : Buffer.from(decodeURIComponent(match[3]!), 'utf8');
+  if (bytes.byteLength > MAX_INLINE_FILE_BYTES) invalid('This attachment is too large to send as text.');
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  return { type: 'text', text: `<file name="${name.replace(/"/g, "'")}">\n${text}\n</file>` };
+}
+
 function messageContent(value: unknown, role: string): unknown {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) invalid('Message content must be text or a content array.');
@@ -44,6 +67,7 @@ function messageContent(value: unknown, role: string): unknown {
     if (part.type === 'input_image' && role === 'user' && typeof part.image_url === 'string') {
       return { type: 'image_url', image_url: { url: part.image_url, ...(typeof part.detail === 'string' ? { detail: part.detail } : {}) } };
     }
+    if (part.type === 'input_file' && role === 'user') return fileContent(part);
     invalid('This content type requires a native Responses connection.');
   });
 }

@@ -4,6 +4,13 @@ import { codeBuddyHeaders, normalizeCodeBuddyResponseChunk, prepareCodeBuddyRequ
 import { chatUsage } from '../electron/bridge/usage';
 
 describe('CodeBuddy Chat Completions adapter', () => {
+  it('sends Codex ultra reasoning as the gateway max level and leaves other levels unchanged', () => {
+    const request = (effort: string) => prepareCodeBuddyRequest(toChatRequest({ input: 'hi', reasoning: { effort } }, 'gpt-6.2-sol', 'gpt-6.2-sol')).body.reasoning_effort;
+    expect(request('ultra')).toBe('max');
+    expect(request('xhigh')).toBe('xhigh');
+    expect(request('low')).toBe('low');
+  });
+
   it('preserves explicit options and sends exact user image parts', () => {
     const image = 'data:image/png;base64,cGljdHVyZQ==';
     const request = toChatRequest({
@@ -118,6 +125,9 @@ describe('CodeBuddy Chat Completions adapter', () => {
     expect(upstream.usage.prompt_tokens).toBe(0);
     expect(normalizeCodeBuddyResponseChunk({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } })).toEqual({ choices: [] });
     expect(normalizeCodeBuddyResponseChunk({ choices: [{ finish_reason: 'stop', delta: null }] })).toEqual({ choices: [{ finish_reason: 'stop', delta: {} }] });
+    // Claude chunks: empty finish reason and empty tool call list on every intermediate frame.
+    expect(normalizeCodeBuddyResponseChunk({ choices: [{ index: 0, finish_reason: '', delta: { content: 'Pong', tool_calls: [], function_call: null } }] }))
+      .toEqual({ choices: [{ index: 0, finish_reason: null, delta: { content: 'Pong', function_call: null } }] });
   });
 
   it('distinguishes unknown cache usage from an explicitly reported zero', () => {

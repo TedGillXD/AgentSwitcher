@@ -204,13 +204,15 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Windows 和 macOS 安装包 / Windows and macOS installers.
 
-          - 自定义配置新增 CodeBuddy 网关协议，可手动填写兼容网关地址、API Key 和模型 ID。
-          - 支持流式回复、图片输入、工具调用及子代理，并兼容「全部第三方 API」。模型能力可在高级选项中按需配置。
-          - 连接验证会向所选模型发送简短请求，输出最多 16 tokens，按服务商规则计费。
+          - CodeBuddy 兼容网关新增浏览器账号登录、加密会话保存和自动续期。登录后自动读取模型目录、最大上下文窗口及图片能力，支持主实例、副实例和「全部第三方 API」。网关地址由用户填写。
+          - 新增浅色、深色及跟随系统主题，保存外观偏好并优化窗口首次显示。
+          - 扩展图片和文件附件支持。自定义模型默认启用附件与标准思考档位，可在高级选项中按模型调整。
+          - 改进网关工具调用、推理参数和连接测试的兼容处理。连接测试可能产生由服务商计费的简短推理请求。
 
-          - Add a CodeBuddy gateway protocol for custom connections with a user-provided endpoint, API key, and model IDs.
-          - Support streaming replies, image input, tool calls, subagents, and All third-party APIs. Model capabilities are configurable in Advanced options.
-          - Connection testing sends a short request to the selected model with at most 16 output tokens, billed by the provider.
+          - Add browser account sign-in, encrypted sessions, and automatic renewal for compatible CodeBuddy gateways. Sign-in loads the model catalog, largest context windows, and image capabilities. Primary and secondary instances and All third-party APIs are supported. Gateway endpoints are user-provided.
+          - Add light, dark, and system themes with saved preferences and improved initial window rendering.
+          - Expand image and file attachments. Custom models enable attachments and standard reasoning levels by default, with per-model controls in Advanced options.
+          - Improve gateway tool calls, reasoning parameters, and connection testing. Connection tests may send short inference requests billed by the provider.
 
           - Windows x64: Intel / AMD PC；Windows arm64: ARM PC。
           - macOS x64: Intel Mac；macOS arm64: Apple Silicon (M1 及更新)。

@@ -64,10 +64,36 @@ describe('CodeBuddy connection probe', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it.each([302, 400, 429, 500])('does not retry HTTP %s', async status => {
+  it.each([302, 429, 500])('does not retry HTTP %s', async status => {
     const fetcher = mockResponse(new Response(`provider-private-detail ${key}`, { status }));
     await rejectsSafely(probeCodeBuddy(base, key, 'fixture-model'));
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a rejected model request (HTTP 400) separately, without retrying or leaking the body', async () => {
+    const fetcher = mockResponse(new Response(`provider-private-detail ${key}`, { status: 400 }));
+    await rejectsSafely(probeCodeBuddy(base, key, 'fixture-model'), 'MODEL_REQUEST_REJECTED');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('prepends a system message only for Claude models', async () => {
+    const fetcher = mockResponse(sse(completed()));
+    await probeCodeBuddy(base, key, 'claude-sonnet-5.5');
+    mockResponse(sse(completed()));
+    await probeCodeBuddy(base, key, 'gpt-6.2-sol');
+    const roles = (call: number) => JSON.parse(String(fetcher.mock.calls[call]![1]!.body)).messages.map((m: { role: string }) => m.role);
+    expect(roles(0)).toEqual(['system', 'user']);
+    expect(roles(1)).toEqual(['user']);
+  });
+
+  it('accepts chunks that carry an empty tool_calls array', async () => {
+    mockResponse(sse(chunk({ content: 'Pong', tool_calls: [], function_call: null }) + chunk({ content: '', tool_calls: [] }, 'stop') + 'data: [DONE]\n\n'));
+    await expect(probeCodeBuddy(base, key, 'claude-sonnet-5.5')).resolves.toBeUndefined();
+  });
+
+  it('accepts a reply whose 16-token budget was spent on hidden reasoning', async () => {
+    mockResponse(sse(chunk({}, 'length') + 'data: [DONE]\n\n'));
+    await expect(probeCodeBuddy(base, key, 'gateway-model')).resolves.toBeUndefined();
   });
 
   it('sanitizes transport failures', async () => {
@@ -80,7 +106,7 @@ describe('CodeBuddy connection probe', () => {
     chunk({}, 'stop') + 'data: [DONE]\n\n', completed({ content: '  ' }), completed({ content: 42 }),
     'data: invalid-json\n\n', 'data: null\n\n', 'data: {"choices":[]}\n\n',
     completed({ content: 'pong' }, 'tool_calls'), completed({ content: 'pong' }, 'content_filter'),
-    chunk({ content: 'pong', tool_calls: [] }, 'stop') + 'data: [DONE]\n\n',
+    chunk({ content: 'pong', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'x', arguments: '{}' } }] }, 'stop') + 'data: [DONE]\n\n',
     chunk({ content: 'pong' }, 'stop') + chunk({ content: 'extra' }) + 'data: [DONE]\n\n',
     'data: {"choices":[{"index":1,"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
     'data: {"choices":[{"index":0,"delta":null,"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',

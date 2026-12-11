@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import type { ApiProfileConfig, ApiProtocol, AppState, ConnectionInput, ConnectionResult, ProfileId, SaveProfileInput, SaveSettingsInput, SwitchResult } from '../shared/types';
+import type { ApiProfileConfig, ApiProtocol, AppState, CodeBuddyAuthStatus, CodeBuddyLoginPoll, ConnectionInput, ConnectionResult, ProfileId, SaveProfileInput, SaveSettingsInput, SwitchResult } from '../shared/types';
 import { PROVIDER_PRESETS } from '../shared/provider-presets';
 import { ALL_API_PROFILE_ID, availableDeepseekModels, profileModelReasoning } from '../shared/models';
 import { activeProfile, catalogFile, chatgptConfig, configHash, managedApiConfig, managedEndpoint, snapshotConfig, snapshotModelSelection, usesManagedCatalog } from './config';
@@ -11,9 +11,11 @@ import { AppError, errorCode } from './errors';
 import { atomicWrite, readOptional } from './files';
 import { LocalStore, profileApiKey, validateBaseUrl, validateProfile, validateSettings, type SecretData } from './store';
 import type { CodexInstallation, CodexProcess } from './platform/codex-process';
-import type { BridgeModelRoute, BridgeOptions, LocalBridge } from './bridge';
+import type { BridgeModelRoute, BridgeOptions, LocalBridge, ProviderCredentials } from './bridge';
 import type { SecondaryInstanceManager } from './secondary-instance';
 import { probeCodeBuddy } from './bridge/codebuddy-probe';
+import { CodeBuddyAuth, controlRootOf, type CodeBuddyCatalogModel, type CodeBuddySessionStore } from './bridge/codebuddy-auth';
+import { MemoryCodeBuddySessions } from './codebuddy-sessions';
 
 export interface ServiceOptions {
   store: LocalStore;
@@ -24,6 +26,10 @@ export interface ServiceOptions {
   platform?: string;
   onChange?: (state: AppState) => void;
   onLoginPreference?: (enabled: boolean) => void;
+  openExternal?: (url: string) => Promise<void>;
+  /** Shared with the secondary instance so one sign-in serves both. */
+  codeBuddy?: CodeBuddyAuth;
+  codeBuddySessions?: CodeBuddySessionStore;
 }
 
 type ManagedProfile = { catalog: CodexApiProfile } & (
@@ -39,7 +45,11 @@ export class ProfileService {
   private busy = false;
   private lastError: string | null = null;
   private readonly platform: string;
-  constructor(private readonly options: ServiceOptions) { this.platform = options.platform ?? process.platform; }
+  private readonly codeBuddy: CodeBuddyAuth;
+  constructor(private readonly options: ServiceOptions) {
+    this.platform = options.platform ?? process.platform;
+    this.codeBuddy = options.codeBuddy ?? new CodeBuddyAuth(options.codeBuddySessions ?? new MemoryCodeBuddySessions());
+  }
   get isBusy(): boolean { return this.busy; }
   get configPath(): string { return join(this.options.store.settings.codexHome, 'config.toml'); }
   private selected(text: string | null): string {
@@ -51,6 +61,40 @@ export class ProfileService {
     const profile = this.options.store.profiles.find((p) => p.id === id);
     if (!profile) throw new AppError('PROFILE_NOT_FOUND');
     return profile;
+  }
+  private codeBuddyCredentials(profile: ApiProfileConfig, apiKey?: string): ProviderCredentials | undefined {
+    return this.codeBuddy.credentialsFor(profile, apiKey);
+  }
+  async codeBuddyStatus(baseUrl: string): Promise<CodeBuddyAuthStatus> {
+    try {
+      return this.codeBuddy.status(this.normalizeBase(baseUrl));
+    } catch {
+      return { loggedIn: false };
+    }
+  }
+  async codeBuddyStartLogin(baseUrl: string): Promise<{ state: string }> {
+    const base = this.normalizeBase(baseUrl);
+    if (!this.options.store.encryptionAvailable) throw new AppError('ENCRYPTION_UNAVAILABLE');
+    if (!this.options.openExternal) throw new AppError('CODEBUDDY_LOGIN_FAILED');
+    const { state, authUrl } = await this.codeBuddy.startLogin(base);
+    try { await this.options.openExternal(authUrl); }
+    catch { throw new AppError('CODEBUDDY_LOGIN_FAILED'); }
+    return { state };
+  }
+  async codeBuddyLoginPoll(state: string): Promise<CodeBuddyLoginPoll> {
+    return this.codeBuddy.pollLogin(state);
+  }
+  async codeBuddyLogout(baseUrl: string): Promise<void> {
+    if (this.busy) throw new AppError('SWITCH_IN_PROGRESS');
+    const base = this.normalizeBase(baseUrl);
+    const root = controlRootOf(base);
+    // A running bridge would otherwise keep a profile alive with no credential.
+    const selected = this.selected(await readOptional(this.configPath));
+    const inUse = (id: string): boolean => selected === id || selected === ALL_API_PROFILE_ID ||
+      Boolean(this.options.secondary?.usesProfile(id));
+    if (this.options.store.profiles.some((profile) => profile.protocol === 'codebuddy' &&
+        controlRootOf(profile.baseUrl) === root && inUse(profile.id))) throw new AppError('PROFILE_IN_USE');
+    await this.codeBuddy.logout(base);
   }
   private ownedEndpoint(text: string, secrets: SecretData): { port: number; token: string; model: string } {
     const endpoint = managedEndpoint(text);
@@ -66,11 +110,15 @@ export class ProfileService {
     const routes: BridgeModelRoute[] = [];
     for (const profile of this.options.store.profiles) {
       const apiKey = profileApiKey(secrets, profile.id);
-      if (!apiKey) continue;
+      const credentials = this.codeBuddyCredentials(profile, apiKey);
+      if (!apiKey && !credentials) continue;
       for (const { upstreamId } of codexApiProfile(profile).models) {
         const slug = `${profile.id}/${upstreamId}`;
         models.push({ slug, upstreamId, profile });
-        routes.push({ slug, upstreamModel: upstreamId, baseUrl: profile.baseUrl, apiKey, protocol: profile.protocol, profileId: profile.id });
+        routes.push({
+          slug, upstreamModel: upstreamId, baseUrl: profile.baseUrl, protocol: profile.protocol, profileId: profile.id,
+          ...(apiKey ? { apiKey } : {}), ...(credentials ? { credentials } : {}),
+        });
       }
     }
     if (!routes.length) throw new AppError('API_KEY_REQUIRED');
@@ -84,8 +132,13 @@ export class ProfileService {
     };
     const { profile } = target;
     const apiKey = profileApiKey(secrets, profile.id);
-    if (!apiKey) throw new AppError('API_KEY_REQUIRED');
-    return { port, token, apiKey, baseUrl: profile.baseUrl, model: profile.defaultModel, models: profile.modelIds, protocol: profile.protocol, usageProfileId: profile.id };
+    const credentials = this.codeBuddyCredentials(profile, apiKey);
+    if (!apiKey && !credentials) throw new AppError('API_KEY_REQUIRED');
+    return {
+      port, token, baseUrl: profile.baseUrl, model: profile.defaultModel, models: profile.modelIds,
+      protocol: profile.protocol, usageProfileId: profile.id,
+      ...(apiKey ? { apiKey } : {}), ...(credentials ? { credentials } : {}),
+    };
   }
   private async writeCatalog(profile: CodexApiProfile): Promise<void> {
     await atomicWrite(catalogFile(this.options.store.settings.codexHome, profile.id), codexModelCatalog(profile));
@@ -143,7 +196,11 @@ export class ProfileService {
     } catch (error) { this.lastError = errorCode(error); }
     let secrets: SecretData = {};
     try { secrets = store.getSecrets(); } catch { /* Keep inaccessible secrets untouched. */ }
-    const profiles = store.profiles.map((profile) => ({ ...profile, hasApiKey: Boolean(profileApiKey(secrets, profile.id)) }));
+    const profiles = store.profiles.map((profile) => ({
+      ...profile,
+      hasApiKey: Boolean(profileApiKey(secrets, profile.id)),
+      ...(profile.protocol === 'codebuddy' ? { codeBuddy: this.codeBuddy.status(profile.baseUrl) } : {}),
+    }));
     const secondaryInstance = await this.options.secondary?.getState() ?? null;
     return {
       version: this.options.version, platform: this.platform, settings: store.settings, profiles,
@@ -230,14 +287,19 @@ export class ProfileService {
       const baseUrl = this.normalizeBase(input.baseUrl);
       let modelIds = input.modelIds;
       if (!modelIds?.length) {
-        if (!apiKey) throw new AppError('API_KEY_REQUIRED');
-        if (input.protocol === 'codebuddy') throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
-        const result = await this.queryModels(baseUrl, apiKey);
-        if (!result.ok) {
-          const preset = PROVIDER_PRESETS.find((preset) => preset.preset === input.preset && preset.baseUrl === baseUrl);
-          if (result.error === 'MODEL_DISCOVERY_UNAVAILABLE' && preset?.modelIds.length) modelIds = [...preset.modelIds];
-          else throw new AppError(result.error ?? 'MODEL_DISCOVERY_FAILED');
-        } else modelIds = result.models;
+        if (input.protocol === 'codebuddy' && this.codeBuddy.hasSession(baseUrl)) {
+          modelIds = (await this.codeBuddy.catalog(baseUrl)).map((entry) => entry.id);
+        }
+        if (!modelIds?.length) {
+          if (!apiKey) throw new AppError(input.protocol === 'codebuddy' ? 'CODEBUDDY_AUTH_REQUIRED' : 'API_KEY_REQUIRED');
+          if (input.protocol === 'codebuddy') throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
+          const result = await this.queryModels(baseUrl, apiKey);
+          if (!result.ok) {
+            const preset = PROVIDER_PRESETS.find((preset) => preset.preset === input.preset && preset.baseUrl === baseUrl);
+            if (result.error === 'MODEL_DISCOVERY_UNAVAILABLE' && preset?.modelIds.length) modelIds = [...preset.modelIds];
+            else throw new AppError(result.error ?? 'MODEL_DISCOVERY_FAILED');
+          } else modelIds = result.models;
+        }
       }
       const preferred = input.defaultModel || existing?.defaultModel || PROVIDER_PRESETS.find((p) => p.preset === input.preset)?.defaultModel;
       const defaultModel = input.defaultModel || (preferred && modelIds?.includes(preferred) ? preferred : modelIds?.[0]);
@@ -439,13 +501,13 @@ export class ProfileService {
     try {
       if (input && (typeof input !== 'object' || Object.values(input).some((value) => value !== undefined && typeof value !== 'string'))) throw new AppError('INVALID_SETTINGS');
       const profile = input?.profileId ? this.profile(input.profileId) : this.options.store.profiles.find((p) => p.id === 'deepseek');
-      if (!input?.profileId && !input?.apiKey?.trim() && input?.baseUrl &&
-          this.normalizeBase(input.baseUrl) !== profile?.baseUrl) throw new AppError('API_KEY_REQUIRED');
-      const key = input?.apiKey?.trim() || (profile ? profileApiKey(this.options.store.getSecrets(), profile.id) : undefined);
-      if (!key) throw new AppError('API_KEY_REQUIRED');
       const base = this.normalizeBase(input?.baseUrl ?? profile?.baseUrl ?? '');
       const protocol = input?.protocol ?? profile?.protocol ?? 'auto';
       if (!['auto', 'responses', 'chat_completions', 'codebuddy'].includes(protocol)) throw new AppError('INVALID_PROFILE');
+      const key = input?.apiKey?.trim() ||
+        (profile && base === this.normalizeBase(profile.baseUrl) ? profileApiKey(this.options.store.getSecrets(), profile.id) : undefined);
+      const signedIn = protocol === 'codebuddy' && this.codeBuddy.hasSession(base);
+      if (!key && !signedIn) throw new AppError(protocol === 'codebuddy' ? 'CODEBUDDY_AUTH_REQUIRED' : 'API_KEY_REQUIRED');
       const model = input?.model || (base === profile?.baseUrl ? profile?.defaultModel : undefined);
       const knownModels = base === profile?.baseUrl && protocol === profile.protocol ? profile.modelIds : undefined;
       const result = await this.queryModels(base, key, protocol, model, knownModels);
@@ -456,18 +518,12 @@ export class ProfileService {
   private normalizeBase(input: string): string {
     return validateBaseUrl(input.trim().replace(/\/(?:chat\/completions|responses|models)\/?$/, ''));
   }
-  private async queryModels(base: string, key: string, protocol?: ApiProtocol, model?: string, knownModels?: string[]): Promise<ConnectionResult> {
+  private async queryModels(base: string, key: string | undefined, protocol?: ApiProtocol, model?: string, knownModels?: string[]): Promise<ConnectionResult> {
+    if (protocol === 'codebuddy') return this.queryCodeBuddy(base, key, model, knownModels);
     const start = performance.now();
+    if (!key) throw new AppError('API_KEY_REQUIRED');
     if (key.length > 4096 || /[\r\n\x00]/.test(key)) throw new AppError('INVALID_SETTINGS');
     try {
-      if (protocol === 'codebuddy') {
-        const models = knownModels ?? [];
-        const selected = model || models[0] || '';
-        if (!selected) throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
-        if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(selected)) throw new AppError('INVALID_PROFILE');
-        await probeCodeBuddy(base, key, selected);
-        return { ok: true, latencyMs: Math.round(performance.now() - start), models: [...new Set([...models, selected])], modelsSource: 'configured' };
-      }
       const response = await fetch(base + '/models', { headers: { Authorization: 'Bearer ' + key }, redirect: 'error', signal: AbortSignal.timeout(10000) });
       if (!response.ok) {
         await response.body?.cancel();
@@ -478,6 +534,54 @@ export class ProfileService {
         typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(id)))].slice(0, 1000);
       if (!models.length) throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
       return { ok: true, latencyMs: Math.round(performance.now() - start), models };
+    } catch (error) {
+      return { ok: false, latencyMs: Math.round(performance.now() - start), error: errorCode(error) === 'OPERATION_FAILED' ? 'CONNECTION_FAILED' : errorCode(error) };
+    }
+  }
+  /**
+   * CodeBuddy gateways expose no `/models` list: authenticated callers read
+   * `/v3/config` (with enterprise identity headers) and verify chat separately.
+   */
+  private async queryCodeBuddy(base: string, key: string | undefined, model?: string, knownModels?: string[]): Promise<ConnectionResult> {
+    const start = performance.now();
+    try {
+      let catalog: CodeBuddyCatalogModel[] = [];
+      let token = key;
+      let signedIn = false;
+      if (this.codeBuddy.hasSession(base)) {
+        try {
+          catalog = await this.codeBuddy.catalog(base);
+          token = await this.codeBuddy.accessToken(base);
+          signedIn = true;
+        } catch (error) {
+          // Only a lapsed sign-in falls back to a saved key; an outage is reported as such.
+          const lapsed = error instanceof AppError && ['CODEBUDDY_AUTH_REQUIRED', 'CODEBUDDY_AUTH_EXPIRED', 'CODEBUDDY_AUTH_REJECTED'].includes(error.code);
+          if (!key || !lapsed) throw error;
+          token = key;
+        }
+      }
+      if (!token) throw new AppError('CODEBUDDY_AUTH_REQUIRED');
+      const known = knownModels ?? [];
+      const models = catalog.length ? catalog.map((entry) => entry.id) : [...known];
+      const selected = model && (models.length === 0 || models.includes(model)) ? model : models[0];
+      if (!selected) throw new AppError('MODEL_DISCOVERY_UNAVAILABLE');
+      try {
+        await probeCodeBuddy(base, token, selected);
+      } catch (error) {
+        // Refresh once when the short-lived token expired between calls.
+        if (!(signedIn && error instanceof AppError && error.code === 'API_KEY_REJECTED')) throw error;
+        this.codeBuddy.invalidate(base, token);
+        await probeCodeBuddy(base, await this.codeBuddy.accessToken(base), selected);
+      }
+      return {
+        ok: true, latencyMs: Math.round(performance.now() - start), models: models.length ? models : [selected],
+        ...(catalog.length ? {
+          modelDetails: Object.fromEntries(catalog.map((entry) => [entry.id, {
+            ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+            ...(entry.supportsImages !== undefined ? { supportsImages: entry.supportsImages } : {}),
+          }])),
+        } : { modelsSource: 'configured' as const }),
+      };
     } catch (error) {
       return { ok: false, latencyMs: Math.round(performance.now() - start), error: errorCode(error) === 'OPERATION_FAILED' ? 'CONNECTION_FAILED' : errorCode(error) };
     }

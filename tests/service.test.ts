@@ -14,6 +14,8 @@ import type { ApiProfile, SaveProfileInput } from '../shared/types';
 import { AppError } from '../electron/errors';
 import type { CodexInstallation, LaunchOptions, StopOptions } from '../electron/platform/codex-process';
 import type { BridgeOptions } from '../electron/bridge';
+import { CodeBuddyAuth } from '../electron/bridge/codebuddy-auth';
+import { MemoryCodeBuddySessions } from '../electron/codebuddy-sessions';
 
 const API_KEY = 'sk-service-fixture-secret';
 const LOCAL_TOKEN = 'a-local-service-token-at-least-sixteen-characters';
@@ -72,8 +74,11 @@ async function fixture(original: string | null = ORIGINAL, secrets: SecretData =
   };
   const onChange = vi.fn();
   const onLoginPreference = vi.fn();
-  const service = new ProfileService({ store, processes, bridge, version: 'test', platform, onChange, onLoginPreference });
-  return { directory, configPath, storePath, store, settings, installation, processes, bridge, service, onChange, onLoginPreference };
+  const openExternal = vi.fn(async (_url: string) => {});
+  const sessions = new MemoryCodeBuddySessions();
+  const codeBuddy = new CodeBuddyAuth(sessions);
+  const service = new ProfileService({ store, processes, bridge, version: 'test', platform, onChange, onLoginPreference, openExternal, codeBuddy });
+  return { directory, configPath, storePath, store, settings, installation, processes, bridge, service, onChange, onLoginPreference, openExternal, sessions, codeBuddy };
 }
 
 function readConfig(path: string): Promise<string> { return readFile(path, 'utf8'); }
@@ -173,6 +178,129 @@ describe('CodeBuddy profiles', () => {
     expect(await f.service.testConnection({ baseUrl: 'https://gateway.example/v2', protocol: 'codebuddy', apiKey: 'sk-fixture' }))
       .toMatchObject({ ok: false, error: 'MODEL_DISCOVERY_UNAVAILABLE' });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  const signedIn = (overrides: Partial<{ accessExpiresAt: number }> = {}) => ({
+    accessToken: 'sso-access', refreshToken: 'sso-refresh',
+    accessExpiresAt: Date.now() + 3600_000, refreshExpiresAt: Date.now() + 86_400_000,
+    domain: 'sso.example', account: { uid: 'u-1', enterpriseId: 'ent-1', enterpriseUserName: 'Tester', departmentFullName: 'Group' },
+    ...overrides,
+  });
+  const catalogResponse = () => new Response(JSON.stringify({ code: 0, data: {
+    agents: [{ name: 'craft', models: ['claude-sonnet-5.5', 'gpt-6.2-sol'] }],
+    models: [
+      { id: 'claude-sonnet-5.5', contextWindow: { defaultLength: 300_000, supportedLengths: [300_000, 1_000_000] }, supportsImages: true },
+      { id: 'gpt-6.2-sol', contextWindow: 400_000, supportsImages: false },
+      { id: 'completion-only' },
+    ],
+  } }), { headers: { 'Content-Type': 'application/json' } });
+
+  it('reads the agent catalog with real limits and verifies a model through a sign-in without an API key', async () => {
+    const f = await fixture();
+    const root = 'https://gateway.example';
+    await f.sessions.write(root, signedIn());
+    const profile = await createProfile(f, {
+      protocol: 'codebuddy', baseUrl: `${root}/v2`, modelIds: ['claude-sonnet-5.5'], defaultModel: 'claude-sonnet-5.5', apiKey: undefined,
+    });
+    const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === `${root}/v3/config`) return catalogResponse();
+      if (url === `${root}/v2/chat/completions`) return probeResponse();
+      throw new Error(`unexpected ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await f.service.testConnection({ profileId: profile.id });
+    expect(result).toMatchObject({
+      ok: true, models: ['claude-sonnet-5.5', 'gpt-6.2-sol'],
+      modelDetails: { 'claude-sonnet-5.5': { contextWindow: 1_000_000, supportsImages: true }, 'gpt-6.2-sol': { contextWindow: 400_000, supportsImages: false } },
+    });
+    expect(result.modelsSource).toBeUndefined();
+    const chat = fetchMock.mock.calls.find(([url]) => String(url) === `${root}/v2/chat/completions`)!;
+    expect(chat[1]).toMatchObject({ headers: expect.objectContaining({ Authorization: 'Bearer sso-access' }) });
+    // Claude requests without a system message are rejected by the gateway.
+    expect(JSON.parse(String(chat[1]!.body)).messages[0]).toMatchObject({ role: 'system' });
+    expect(fetchMock).toHaveBeenCalledWith(`${root}/v3/config`, expect.objectContaining({
+      headers: expect.objectContaining({ 'x-enterprise-id': 'ent-1', 'x-user-id': 'u-1' }),
+    }));
+  });
+
+  it('saves a signed-in gateway profile without manual model IDs', async () => {
+    const f = await fixture();
+    const root = 'https://gateway.example';
+    await f.sessions.write(root, signedIn());
+    vi.stubGlobal('fetch', vi.fn(async () => catalogResponse()));
+    const profile = await createProfile(f, { protocol: 'codebuddy', baseUrl: `${root}/v2`, modelIds: undefined, defaultModel: undefined, apiKey: undefined });
+    expect(profile).toMatchObject({ modelIds: ['claude-sonnet-5.5', 'gpt-6.2-sol'], defaultModel: 'claude-sonnet-5.5', hasApiKey: false, codeBuddy: { loggedIn: true } });
+  });
+
+  it('refreshes and persists a rotated token while a switch holds the service lock', async () => {
+    const f = await fixture();
+    const root = 'https://gateway.example';
+    const profile = await createProfile(f, { protocol: 'codebuddy', baseUrl: `${root}/v2`, modelIds: ['m'], defaultModel: 'm', apiKey: undefined });
+    await f.sessions.write(root, signedIn({ accessExpiresAt: Date.now() + 1000 }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ code: 0, data: { accessToken: 'sso-access-2', refreshToken: 'sso-refresh-2', expiresIn: 3600 } }), { headers: { 'Content-Type': 'application/json' } })));
+    let credentialsAtStart: Promise<{ token: string }> | undefined;
+    f.bridge.start.mockImplementation(async (options: BridgeOptions) => {
+      // The bridge asks for a token while switchProfile still holds the lock.
+      if ('credentials' in options && options.credentials) credentialsAtStart = options.credentials.get();
+      return { port: 41987 };
+    });
+    await f.service.switchProfile(profile.id);
+    await expect(credentialsAtStart).resolves.toEqual({ token: 'sso-access-2' });
+    expect(f.sessions.read(root)).toMatchObject({ accessToken: 'sso-access-2', refreshToken: 'sso-refresh-2' });
+  });
+
+  it('starts a secondary instance for a sign-in-only profile', async () => {
+    const f = await fixture();
+    const root = 'https://gateway.example';
+    await f.sessions.write(root, signedIn());
+    const profile = await createProfile(f, { protocol: 'codebuddy', baseUrl: `${root}/v2`, modelIds: ['m'], defaultModel: 'm', apiKey: undefined });
+    const bridge = { isRunning: vi.fn(() => false), start: vi.fn(async (_options: BridgeOptions) => ({ port: 41988 })), stop: vi.fn(async () => {}) };
+    let running = false;
+    const processes = {
+      detect: vi.fn(async () => f.installation),
+      isRunning: vi.fn(async () => running),
+      stop: vi.fn(async () => { running = false; }),
+      launch: vi.fn(async () => { running = true; }),
+    };
+    const secondary = new SecondaryInstanceManager({
+      store: f.store, processes, directory: join(f.directory, 'instances'), createBridge: () => bridge, codeBuddy: f.codeBuddy,
+    });
+    await secondary.start(profile.id);
+    const options = bridge.start.mock.calls[0]![0];
+    expect(options).toMatchObject({ protocol: 'codebuddy', baseUrl: `${root}/v2` });
+    expect('apiKey' in options && options.apiKey).toBeFalsy();
+    await expect(('credentials' in options ? options.credentials : undefined)!.get()).resolves.toEqual({ token: 'sso-access' });
+  });
+
+  it('keeps a sign-in out of the settings file, exposes it in state, and blocks sign-out while in use', async () => {
+    const f = await fixture();
+    const root = 'https://gateway.example';
+    const profile = await createProfile(f, { protocol: 'codebuddy', baseUrl: `${root}/v2`, modelIds: ['m'], defaultModel: 'm', apiKey: 'sk-temp' });
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v2/plugin/auth/state')) return new Response(JSON.stringify({ code: 0, data: { state: 's-1', authUrl: 'https://login.example/authorize' } }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/v2/plugin/auth/token?state=')) return new Response(JSON.stringify({ code: 0, data: { accessToken: 'sso-access', refreshToken: 'sso-refresh', expiresIn: 3600, domain: 'sso.example' } }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.endsWith('/v2/plugin/account')) return new Response(JSON.stringify({ code: 0, data: { uid: 'u-1', enterpriseId: 'ent-1', enterpriseUserName: 'Tester', departmentFullName: 'Group' } }), { headers: { 'Content-Type': 'application/json' } });
+      throw new Error(`unexpected ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const started = await f.service.codeBuddyStartLogin(`${root}/v2`);
+    expect(f.openExternal).toHaveBeenCalledWith('https://login.example/authorize');
+    await expect(f.service.codeBuddyLoginPoll(started.state)).resolves.toMatchObject({ status: 'ok' });
+    expect(f.sessions.read(root)).toMatchObject({ accessToken: 'sso-access', refreshToken: 'sso-refresh' });
+    expect(await readConfig(f.storePath)).not.toContain('sso-access');
+
+    const state = await f.service.getState();
+    expect(state.profiles.find((entry) => entry.id === profile.id)?.codeBuddy).toMatchObject({ loggedIn: true, name: 'Tester', department: 'Group' });
+
+    await f.service.switchProfile(profile.id);
+    await expect(f.service.codeBuddyLogout(`${root}/v2`)).rejects.toThrow('PROFILE_IN_USE');
+    await f.service.switchProfile('chatgpt');
+    await f.service.codeBuddyLogout(`${root}/v2`);
+    expect(f.sessions.read(root)).toBeUndefined();
+    expect((await f.service.getState()).profiles.find((entry) => entry.id === profile.id)?.codeBuddy?.loggedIn).toBe(false);
   });
 });
 
@@ -1018,8 +1146,9 @@ describe('ProfileService API profile management', () => {
     const cleared = await f.service.saveProfile({ ...profile, modelIds: ['example-pro'], imageInputOverrides: {} });
     expect(cleared.profiles.find((item) => item.id === profile.id)?.imageInputOverrides).toBeUndefined();
     await f.service.switchProfile(profile.id);
+    // Reset returns the model to the default, which allows images and files.
     expect(JSON.parse(await readConfig(catalogFile(f.settings.codexHome, profile.id))).models)
-      .toMatchObject([{ slug: 'example-pro', input_modalities: ['text'] }]);
+      .toMatchObject([{ slug: 'example-pro', input_modalities: ['text', 'image'] }]);
   });
 
   it.each([
@@ -1416,7 +1545,8 @@ describe('ProfileService remembers each API model selection', () => {
         slug: 'example-pro', default_reasoning_level: 'medium',
         supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
       },
-      { slug: 'example-fast', default_reasoning_level: null, supported_reasoning_levels: [] },
+      // Unconfigured: the standard levels.
+      { slug: 'example-fast', default_reasoning_level: 'medium', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'ultra' }] },
     ]);
 
     await selectModel(f, 'example-pro', 'high');
@@ -1441,8 +1571,9 @@ describe('ProfileService remembers each API model selection', () => {
     await f.service.switchProfile(profile.id);
     expect(parse(await readConfig(f.configPath))).toMatchObject({ model: 'example-fast', model_reasoning_effort: 'low' });
 
+    // An explicitly empty list turns the controls off.
     await f.service.switchProfile('chatgpt');
-    await f.service.saveProfile({ ...profile, reasoningEfforts: {} });
+    await f.service.saveProfile({ ...profile, reasoningEfforts: { 'example-fast': [] } });
     await f.service.switchProfile(profile.id);
     const config = parse(await readConfig(f.configPath));
     expect(config.model).toBe('example-fast');
@@ -1522,7 +1653,8 @@ describe('ProfileService remembers each API model selection', () => {
     await f.service.switchProfile(profile.id);
     const config = parse(await readConfig(f.configPath));
     expect(config.model).toBe('example-fast');
-    expect(config.model_reasoning_effort).toBeUndefined();
+    // The old desktop choice is discarded; the model's default level applies.
+    expect(config.model_reasoning_effort).toBe('medium');
   });
 
   it('falls back to the configured default after a remembered model is removed', async () => {
@@ -1535,7 +1667,7 @@ describe('ProfileService remembers each API model selection', () => {
     await f.service.switchProfile(profile.id);
     const config = parse(await readConfig(f.configPath));
     expect(config.model).toBe('example-pro');
-    expect(config.model_reasoning_effort).toBeUndefined();
+    expect(config.model_reasoning_effort).toBe('medium');
   });
 
   it('rolls back selection changes on a failed switch and saves the latest choice on retry', async () => {

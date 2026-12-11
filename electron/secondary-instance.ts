@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ApiProfileConfig, ApiUsageSample, SecondaryInstanceState } from '../shared/types';
 import { ALL_API_PROFILE_ID } from '../shared/models';
 import { LocalBridge, type BridgeModelRoute, type BridgeOptions } from './bridge';
+import type { CodeBuddyAuth } from './bridge/codebuddy-auth';
 import { codexApiProfile, codexModelCatalog, type CatalogModelSource, type CodexApiProfile } from './catalog';
 import { activeProfile, catalogFile, chatgptConfig, configHash, managedApiConfig, managedEndpoint, snapshotModelSelection, usesManagedCatalog } from './config';
 import { AppError, errorCode } from './errors';
@@ -23,6 +24,8 @@ export interface SecondaryInstanceOptions {
   directory: string;
   createBridge?: () => InstanceBridge;
   onUsage?: (sample: ApiUsageSample) => void;
+  /** Shared gateway sign-in sessions; profiles signed in this way need no API key. */
+  codeBuddy?: CodeBuddyAuth;
 }
 
 /** The caller serializes mutations with the main profile service's store lock. */
@@ -179,11 +182,15 @@ export class SecondaryInstanceManager {
     const secrets = this.options.store.getSecrets();
     for (const profile of this.options.store.profiles) {
       const apiKey = profileApiKey(secrets, profile.id);
-      if (!apiKey) continue;
+      const credentials = this.options.codeBuddy?.credentialsFor(profile, apiKey);
+      if (!apiKey && !credentials) continue;
       for (const { upstreamId } of codexApiProfile(profile).models) {
         const slug = `${profile.id}/${upstreamId}`;
         models.push({ slug, upstreamId, profile });
-        routes.push({ slug, upstreamModel: upstreamId, baseUrl: profile.baseUrl, apiKey, protocol: profile.protocol, profileId: profile.id });
+        routes.push({
+          slug, upstreamModel: upstreamId, baseUrl: profile.baseUrl, protocol: profile.protocol, profileId: profile.id,
+          ...(apiKey ? { apiKey } : {}), ...(credentials ? { credentials } : {}),
+        });
       }
     }
     if (!routes.length) throw new AppError('API_KEY_REQUIRED');
@@ -207,9 +214,11 @@ export class SecondaryInstanceManager {
     } else {
       const { profile } = target;
       const apiKey = profileApiKey(secrets, profile.id);
-      if (!apiKey) throw new AppError('API_KEY_REQUIRED');
-      options = { token: record.bridgeToken!, port: record.bridgePort, apiKey, baseUrl: profile.baseUrl,
-        model: profile.defaultModel, models: profile.modelIds, protocol: profile.protocol, usageProfileId: profile.id };
+      const credentials = this.options.codeBuddy?.credentialsFor(profile, apiKey);
+      if (!apiKey && !credentials) throw new AppError('API_KEY_REQUIRED');
+      options = { token: record.bridgeToken!, port: record.bridgePort, baseUrl: profile.baseUrl,
+        model: profile.defaultModel, models: profile.modelIds, protocol: profile.protocol, usageProfileId: profile.id,
+        ...(apiKey ? { apiKey } : {}), ...(credentials ? { credentials } : {}) };
     }
     try { return await this.bridge.start(options); }
     catch { throw new AppError('SECONDARY_BRIDGE_FAILED'); }

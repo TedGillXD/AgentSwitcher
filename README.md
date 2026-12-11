@@ -73,7 +73,7 @@ pnpm dist:mac             # macOS Intel + Apple Silicon DMG / ZIP
 
 自定义 API、GLM 和 Kimi 可在“高级选项”的“支持的思考强度”中按模型勾选服务商支持的档位。保存并切换到该配置后，可在 Codex 的模型菜单中选择档位。
 
-使用兼容 CodeBuddy 的网关时，选择「自定义 API」，手动填写服务商提供的地址与 API Key，在「高级选项 → 接口协议」选择「CodeBuddy 网关」，再填写模型 ID。图片输入、思考强度和上下文长度可按模型配置。单独配置和「全部第三方 API」均支持这类连接。点击“测试 API Key”会对所选模型发送最多 16 个输出 token 的简短请求，按服务商规则计费。验证成功表示所选模型的请求可用，模型列表沿用手动配置。
+使用兼容 CodeBuddy 的网关时，选择「自定义 API」，填写服务商提供的地址，在「高级选项 → 接口协议」选择「CodeBuddy 网关」。支持账号登录的网关可点「登录」在浏览器完成登录：不需要 API Key，登录后会自动读取网关的模型目录，并按目录写入模型列表、最大上下文窗口和图片输入能力；访问令牌到期前自动刷新，登录凭据用系统加密单独保存在本机。登录失效时若已保存 API Key，会自动改用 API Key。其他兼容网关仍可只填写 API Key 并手动填写模型 ID。图片输入、思考强度和上下文长度可按模型配置。单独配置和「全部第三方 API」均支持这类连接。点击「测试」会对所选模型发送最多 16 个输出 token 的简短请求，按服务商规则计费。
 
 v0.3.2 起，可在「管理配置 → 目标 API 配置 → 高级选项 → 图片输入」为每个模型单独开启图片输入。先填入或发现模型 ID，再设置对应模型。未单独设置的模型沿用默认能力。保存后，切回该配置或「全部第三方 API」，Codex 会按新的模型能力识别图片。此设置需要服务商及目标模型实际支持图片输入，视觉能力需通过实际图片请求验证。
 
@@ -155,6 +155,8 @@ Run `pnpm install && pnpm dev`. Build with `pnpm build`, run tests with `pnpm te
 Use a new chat after switching providers. On macOS, changing configurations automatically opens a new chat; on other platforms, create one manually. A normal restart does not open a new chat. Existing chats retain their saved `model_provider`, so a ChatGPT chat can still use `openai` after the global model changes to DeepSeek. This mismatch causes errors such as `The 'deepseek-flash' model is not supported when using Codex with a ChatGPT account.` Switch back to the original configuration to continue an earlier chat. There is no need to delete `auth.json`, sign out, or edit chat history; AgentSwitcher leaves them intact.
 
 The loopback proxy forwards native Responses API requests or adapts them to OpenAI-compatible Chat Completions. Automatic model discovery uses `/models`; custom services without discovery require manual model IDs. Your actual key is never written to Codex configuration or renderer storage. There is no AgentSwitcher cloud service. Platform login, real provider inference and signed distribution require acceptance testing on each target OS.
+
+CodeBuddy gateways use the Custom API template with the CodeBuddy protocol. Gateways with account sign-in can be connected through the browser: no API key is needed, the gateway model catalog is loaded automatically along with each model's largest context window and image support, and access tokens refresh automatically. The sign-in is stored separately with system encryption. If a saved API key exists, it is used when the sign-in lapses. Other compatible gateways can still use an API key with manual model IDs.
 
 Open Manage configurations → API usage to see cumulative third-party tokens by configuration and model. Local tracking starts with v0.3.1. The cache hit rate divides cached input tokens by input tokens from requests that reported a cache count. ChatGPT manages subscription usage separately.
 
