@@ -1,6 +1,6 @@
 # AgentSwitcher
 
-一个类似 JetBrains Toolbox 的纯客户端 Codex 配置切换器。基于 Electron、React 和 TypeScript，支持 Windows 托盘和 macOS 菜单栏；点击图标时，在点击所在屏幕的图标附近打开面板，并限制在该屏幕的可用区域内。点击其他位置会保持面板打开，点击关闭按钮或再次点击同屏托盘图标才收起；收起后继续驻留。
+一个纯客户端 Codex 配置切换器。基于 Electron、React 和 TypeScript，支持 Windows 托盘和 macOS 菜单栏；点击图标时，在点击所在屏幕的图标附近打开面板，并限制在该屏幕的可用区域内。点击其他位置会保持面板打开，点击关闭按钮或再次点击同屏托盘图标才收起；收起后继续驻留。
 
 ## 下载安装
 
